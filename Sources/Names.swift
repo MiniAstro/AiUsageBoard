@@ -33,12 +33,24 @@ struct Names: Codable {
         for i in labels.indices where !labels[i].isEmpty && bindings?[i] == "" {
             if rows.indices.contains(i),
                let row = rows[i],
-               row.fixedSlot == nil || row.fixedSlot == i,
                row.service == nil || row.service == "Claude",
                let key = row.generation {
                 bindings?[i] = key
             }
         }
+    }
+    mutating func setAlias(_ alias: String?, for generation: String) {
+        for i in labels.indices where bindings?[i] == generation {
+            labels[i] = ""
+            bindings?[i] = ""
+        }
+        var map = custom ?? [:]
+        if let alias, !alias.isEmpty {
+            map[generation] = alias
+        } else {
+            map.removeValue(forKey: generation)
+        }
+        custom = map.isEmpty ? nil : map
     }
     private struct Reservation: Decodable { let code: String }
     static func reserved(_ label: String, registry: URL?) -> Bool {
@@ -57,31 +69,21 @@ struct Names: Codable {
     }
     func title(_ i: Int, row: Row?) -> String {
         guard let row, let generation = row.generation, let code = row.code else { return "—" }
-        let fixed = row.fixedSlot ?? (row.service == nil && i < 6 ? i : nil)
-        if let fixed, fixed < 6, bindings?[fixed] == generation, !labels[fixed].isEmpty { return labels[fixed] }
         if let alias = custom?[generation], !alias.isEmpty { return alias }
+        if i < labels.count, bindings?[i] == generation, !labels[i].isEmpty { return labels[i] }
         return code
     }
 }
 
 struct DisplayGate {
     private(set) var ready = false
-    private(set) var request: UUID?
-    mutating func refresh() { request = nil; ready = false }
-    mutating func finish(success: Bool) { request = nil; ready = success }
-    mutating func clear() { request = nil }
-    mutating func begin() -> UUID? {
-        guard ready else { return nil }
-        request = UUID()
-        return request
-    }
+    mutating func refresh() { ready = false }
+    mutating func finish(success: Bool) { ready = success }
 }
 
 struct AccountEdit {
     var generation: String?
     var alias = ""
-    var draft = ""
-    var revealed = ""
     mutating func reset(_ key: String?, label: String) {
         self = AccountEdit(generation: key, alias: label)
     }
@@ -172,7 +174,7 @@ struct PlanTarget: Equatable {
         #if BETA
         return service == "Codex"
         #else
-        return service != "Gemini"
+        return true
         #endif
     }
     var options: [String] {

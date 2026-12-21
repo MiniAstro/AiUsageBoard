@@ -1,4 +1,5 @@
 """Local-only counters. Never serialize source records or exception details."""
+import base64
 from collections import Counter
 import datetime as dt
 import hashlib
@@ -9,18 +10,21 @@ import os
 import re
 import secrets
 import select
-import time
 import string
-import stat
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 HOME = Path.home()
 STATE = HOME / 'Library/Application Support/UsageBoard'
+
+MAX_CRED_BYTES = 1048576
+MAX_SESSION_BYTES = 50 * 1024 * 1024
+MAX_META_BYTES = 262144
 
 
 def atomic(path, value):
@@ -54,82 +58,43 @@ def epoch(s):
 
 
 def number(x, limit):
-    return type(x) in (int, float) and 0 <= x <= limit
+    return type(x) in (int, float) and math.isfinite(x) and 0 <= x <= limit
 
 
 def window(used, reset):
     if number(used, 100):
-        return dict(left=round(100-used, 9), reset=reset if number(reset, 4102444800) else None)
-
-
-def team_window(windows, key):
-    w = windows.get(key)
-    if isinstance(w, dict) and number(w.get('usage'), 1):
-        return window(100*w['usage'], epoch(w.get('resetsAt')))
+        return dict(left=round(100 - used, 9), reset=reset if number(reset, 4102444800) else None)
 
 
 def digest(s):
     return hashlib.sha256(s.encode()).hexdigest()
 
 
-def aliases(ids, path):
-    # A separate marker prevents automatic enrollment after mapping loss.
-    marker = path.with_suffix('.check')
-    enrolled = path.with_suffix('.enrolled')
-    if not path.exists() and not marker.exists():
-        if enrolled.exists():
-            return {}
-        if sorted(ids.values()) != list(range(1, 7)):
-            return {}
-        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with marker.open('x') as f:
-            os.fchmod(f.fileno(), 0o600)
-            f.write(digest(json.dumps(ids, sort_keys=True)))
-        atomic(path, ids)
-    mapping = json.loads(path.read_bytes())
-    if digest(json.dumps(mapping, sort_keys=True)) == marker.read_text():
-        if not enrolled.exists():
-            atomic(enrolled, True)
-        return mapping
-    return {}
+def _valid_token_str(token):
+    return (isinstance(token, str) and bool(token.strip()) and token == token.strip()
+            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in token))
 
 
-def team(providers, path, bindings=None):
-    rows = [None]*7
+def _safe_read_file(path, limit):
     try:
-        accounts = providers['claude']['accounts']
-        pairs = [(digest(a['id']), a) for a in accounts
-                 if isinstance(a.get('id'), str) and len(a['id']) == 73]
-        labels = {'account #'+str(i): i for i in range(1, 7)}
-        plans = {i: 'default_claude_max_'+('20x' if i == 6 else '5x') for i in range(1, 7)}
-        initial = {k: labels[a['label']] for k, a in pairs if a.get('label') in labels
-                   and a.get('plan') == plans[labels[a['label']]]}
-        mapping = aliases(initial if len(accounts) == 6 else {}, path)
-        for k, a in pairs:
-            i = mapping.get(k)
-            if (not i or sum(h == k for h, _ in pairs) != 1 or a.get('plan') != plans[i]
-                    or a.get('measureError') or a.get('error') or a.get('enabled') is False):
-                continue
-            w = a.get('windows') or {}
-            if isinstance(w, dict):
-                if bindings is not None:
-                    bindings[i-1] = 'claude:' + k
-                # Only this owner's enrolled Claude mapping has a confirmed tier.
-                rows[i-1] = dict(at=epoch(a.get('measuredAt')), claudeTier=(
-                                     'Max' if a['plan'] == 'default_claude_max_20x' else 'Team'),
-                                 short=team_window(w, '5h'),
-                                 week=team_window(w, '7d'))
-    except (OSError, KeyError, TypeError, ValueError, AttributeError):
-        pass
-    try:
-        g = providers['gemini']
-        w, = [a['windows'] for a in g['groups'] if a.get('name') == 'Gemini Models']
-        if not g.get('measureError'):
-            rows[6] = dict(at=epoch(g.get('measuredAt')), short=team_window(w, '5h'),
-                           week=team_window(w, 'weekly'))
-    except (KeyError, TypeError, ValueError, AttributeError):
-        pass
-    return rows
+        if path.is_symlink() or not path.is_file():
+            return None
+        if path.stat().st_size > limit:
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _check_expiry(expires, now=None):
+    """Validate optional numeric expiry (seconds or milliseconds). Reject NaN/Inf/bool/expired."""
+    if expires is None:
+        return True
+    if type(expires) not in (int, float) or not math.isfinite(expires):
+        return False
+    exp_sec = expires / 1000.0 if expires > 1e12 else float(expires)
+    current = time.time() if now is None else now
+    return math.isfinite(exp_sec) and exp_sec > current
 
 
 def claude_plan_fields(plan=None, sub=None):
@@ -153,7 +118,36 @@ def claude_plan_fields(plan=None, sub=None):
     return fields
 
 
-def claude_slots(rows, path):
+def gemini_plan_fields(tier=None):
+    """Allowlisted Gemini plan metadata only. Never expose raw strings."""
+    if isinstance(tier, dict):
+        candidates = [tier.get('id'), tier.get('name')]
+    elif isinstance(tier, str):
+        candidates = [tier]
+    else:
+        return {}
+    for raw in candidates:
+        if not isinstance(raw, str):
+            continue
+        norm = raw.strip().lower()
+        if not norm:
+            continue
+        if 'ultra' in norm:
+            return dict(geminiPlan='AI Ultra')
+        if 'enterprise' in norm:
+            return dict(geminiPlan='Enterprise')
+        if 'business' in norm or 'standard' in norm or 'team' in norm:
+            return dict(geminiPlan='Business')
+        if 'pro' in norm:
+            return dict(geminiPlan='AI Pro')
+        if 'plus' in norm:
+            return dict(geminiPlan='AI Plus')
+        if 'free' in norm or 'legacy' in norm or 'individual' in norm:
+            return dict(geminiPlan='Free')
+    return {}
+
+
+def service_slots(rows, path):
     if not rows:
         return []
     slots = json.loads(path.read_bytes()) if path.exists() else {}
@@ -172,133 +166,6 @@ def claude_slots(rows, path):
     return ordered
 
 
-def _legacy_initial_match(accounts):
-    if not isinstance(accounts, list) or len(accounts) != 6:
-        return False
-    labels = {'account #' + str(i): i for i in range(1, 7)}
-    plans = {i: 'default_claude_max_' + ('20x' if i == 6 else '5x') for i in range(1, 7)}
-    seen = set()
-    for a in accounts:
-        if not isinstance(a, dict):
-            return False
-        aid = a.get('id')
-        label = a.get('label')
-        if not isinstance(aid, str) or len(aid) != 73 or label not in labels:
-            return False
-        slot = labels[label]
-        if a.get('plan') != plans[slot] or slot in seen:
-            return False
-        seen.add(slot)
-    return len(seen) == 6
-
-
-def dynamic_team(providers, state_dir, bindings):
-    """Support both legacy 6-slot enrollment and dynamic N-account TeamAI."""
-    aliases_path = state_dir / 'aliases.json'
-    marker_path = aliases_path.with_suffix('.check')
-    enrolled_path = aliases_path.with_suffix('.enrolled')
-    legacy_present = aliases_path.exists() or marker_path.exists() or enrolled_path.exists()
-    accounts = (providers.get('claude') or {}).get('accounts')
-    if not isinstance(accounts, list):
-        accounts = []
-    use_legacy = legacy_present or _legacy_initial_match(accounts)
-    seen_hashes = set()
-    legacy_mapping = {}
-
-    if use_legacy:
-        rows = team(providers, aliases_path, bindings)
-        if aliases_path.exists() and marker_path.exists():
-            try:
-                loaded = json.loads(aliases_path.read_bytes())
-                if digest(json.dumps(loaded, sort_keys=True)) == marker_path.read_text():
-                    legacy_mapping = loaded
-            except (OSError, ValueError, TypeError):
-                legacy_mapping = {}
-        for i in range(6):
-            if rows[i] is not None:
-                rows[i]['service'] = 'Claude'
-                rows[i]['fixedSlot'] = i
-                if i in bindings and bindings[i].startswith('claude:'):
-                    seen_hashes.add(bindings[i].split(':', 1)[1])
-        if rows[6] is not None:
-            rows[6]['service'] = 'Gemini'
-            bindings[6] = 'gemini:models'
-        if legacy_mapping:
-            id_counts = Counter(a.get('id') for a in accounts if isinstance(a.get('id'), str))
-            extras = []
-            for a in accounts:
-                aid = a.get('id')
-                if (not isinstance(aid, str) or not aid.strip() or aid != aid.strip()
-                        or id_counts[aid] != 1 or a.get('enabled') is False
-                        or a.get('error') or a.get('measureError')):
-                    continue
-                k = digest(aid)
-                if k in legacy_mapping or k in seen_hashes:
-                    continue
-                w = a.get('windows') or {}
-                if not isinstance(w, dict):
-                    continue
-                row = dict(at=epoch(a.get('measuredAt')), service='Claude', _hash=k,
-                           short=team_window(w, '5h'), week=team_window(w, '7d'))
-                row.update(claude_plan_fields(a.get('plan')))
-                extras.append(row)
-            if extras:
-                try:
-                    ordered = claude_slots(extras, state_dir / 'claude-slots.json')
-                except (OSError, ValueError, TypeError):
-                    ordered = extras
-                for row in ordered:
-                    k = row.pop('_hash')
-                    idx = len(rows)
-                    rows.append(row)
-                    bindings[idx] = 'claude:' + k
-                    seen_hashes.add(k)
-        return rows, seen_hashes, legacy_mapping
-
-    # General dynamic mode (0, 1, 2, 6, 8, ... TeamAI accounts, no empty padding).
-    claude_rows = []
-    id_counts = Counter(a.get('id') for a in accounts if isinstance(a.get('id'), str))
-    for a in accounts:
-        if not isinstance(a, dict):
-            continue
-        aid = a.get('id')
-        if (not isinstance(aid, str) or not aid.strip() or aid != aid.strip()
-                or id_counts[aid] != 1 or a.get('enabled') is False
-                or a.get('error') or a.get('measureError')):
-            continue
-        w = a.get('windows') or {}
-        if not isinstance(w, dict):
-            continue
-        k = digest(aid)
-        row = dict(at=epoch(a.get('measuredAt')), service='Claude', _hash=k,
-                   short=team_window(w, '5h'), week=team_window(w, '7d'))
-        row.update(claude_plan_fields(a.get('plan')))
-        claude_rows.append(row)
-    if claude_rows:
-        try:
-            claude_rows = claude_slots(claude_rows, state_dir / 'claude-slots.json')
-        except (OSError, ValueError, TypeError):
-            pass
-    rows = []
-    for row in claude_rows:
-        k = row.pop('_hash')
-        idx = len(rows)
-        rows.append(row)
-        bindings[idx] = 'claude:' + k
-        seen_hashes.add(k)
-    try:
-        g = providers.get('gemini')
-        if isinstance(g, dict) and not g.get('measureError'):
-            w, = [a['windows'] for a in g['groups'] if a.get('name') == 'Gemini Models']
-            idx = len(rows)
-            rows.append(dict(at=epoch(g.get('measuredAt')), service='Gemini',
-                             short=team_window(w, '5h'), week=team_window(w, 'weekly')))
-            bindings[idx] = 'gemini:models'
-    except (KeyError, TypeError, ValueError, AttributeError):
-        pass
-    return rows, seen_hashes, legacy_mapping
-
-
 def _extract_claude_oauth(raw, now=None):
     """Parse local Claude Code OAuth credentials in memory. Never persist tokens."""
     if not isinstance(raw, dict):
@@ -307,17 +174,10 @@ def _extract_claude_oauth(raw, now=None):
     if not isinstance(oauth, dict):
         return None
     token = oauth.get('accessToken')
-    if (not isinstance(token, str) or not token.strip() or token != token.strip()
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in token)):
+    if not _valid_token_str(token):
         return None
-    expires = oauth.get('expiresAt')
-    if type(expires) in (int, float):
-        if not math.isfinite(expires):
-            return None
-        exp_sec = expires / 1000.0 if expires > 1e12 else float(expires)
-        current = time.time() if now is None else now
-        if not math.isfinite(exp_sec) or exp_sec <= current:
-            return None
+    if not _check_expiry(oauth.get('expiresAt'), now=now):
+        return None
     au = oauth.get('accountUuid')
     ou = oauth.get('organizationUuid')
     au_ok = isinstance(au, str) and bool(au.strip()) and au == au.strip()
@@ -352,17 +212,7 @@ def _record_keychain_backoff(backoff_file, until):
         pass
 
 
-def read_claude_oauth_credentials(home=None, state_dir=None, now=None):
-    """Read local Claude Code OAuth token safely without blocking or leaking secrets."""
-    root = HOME if home is None else home
-    cred_file = root / '.claude/.credentials.json'
-    try:
-        if cred_file.is_file() and not cred_file.is_symlink() and cred_file.stat().st_size <= 1048576:
-            creds = _extract_claude_oauth(json.loads(cred_file.read_bytes()), now=now)
-            if creds is not None:
-                return creds
-    except (OSError, ValueError, TypeError):
-        pass
+def _read_claude_keychain(service_name, state_dir=None, now=None):
     if sys.platform != 'darwin':
         return None
     backoff_file = (state_dir / '.claude-keychain-backoff') if state_dir is not None else None
@@ -377,20 +227,20 @@ def read_claude_oauth_credentials(home=None, state_dir=None, now=None):
             pass
     try:
         probe = subprocess.run(
-            ['/usr/bin/security', 'find-generic-password', '-s', 'Claude Code-credentials'],
+            ['/usr/bin/security', 'find-generic-password', '-s', service_name],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True, timeout=2)
         if probe.returncode != 0:
             return None
         secret = subprocess.run(
-            ['/usr/bin/security', 'find-generic-password', '-s', 'Claude Code-credentials', '-w'],
+            ['/usr/bin/security', 'find-generic-password', '-s', service_name, '-w'],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             start_new_session=True, timeout=3)
         if secret.returncode != 0:
             # Deny / locked keychain failure: back off to prevent repeated Keychain prompts.
             _record_keychain_backoff(backoff_file, current + 1800)
             return None
-        if not secret.stdout or len(secret.stdout) > 1048576:
+        if not secret.stdout or len(secret.stdout) > MAX_CRED_BYTES:
             return None
         return _extract_claude_oauth(json.loads(secret.stdout.decode('utf-8')), now=now)
     except subprocess.TimeoutExpired:
@@ -398,6 +248,48 @@ def read_claude_oauth_credentials(home=None, state_dir=None, now=None):
         return None
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, UnicodeDecodeError):
         return None
+
+
+def read_claude_oauth_credentials(home=None, state_dir=None, now=None):
+    """Read local Claude Code OAuth token safely without blocking or leaking secrets."""
+    root = HOME if home is None else home
+    claude_dir = root / '.claude'
+    if not claude_dir.is_symlink() and claude_dir.is_dir():
+        raw = _safe_read_file(claude_dir / '.credentials.json', MAX_CRED_BYTES)
+        if raw is not None:
+            try:
+                creds = _extract_claude_oauth(json.loads(raw), now=now)
+                if creds is not None:
+                    return creds
+            except (ValueError, TypeError):
+                pass
+    return _read_claude_keychain('Claude Code-credentials', state_dir=state_dir, now=now)
+
+
+def read_all_claude_oauth_credentials(home=None, state_dir=None, now=None):
+    """Discover standalone Claude Code OAuth credentials across default and CLAUDE_CONFIG_DIR."""
+    found = []
+    seen = set()
+    primary = read_claude_oauth_credentials(home=home, state_dir=state_dir, now=now)
+    if primary is not None:
+        seen.add(primary['hash'])
+        found.append(primary)
+    extra_dir = os.environ.get('CLAUDE_CONFIG_DIR', '').strip()
+    if extra_dir:
+        extra_path = Path(extra_dir)
+        root = HOME if home is None else home
+        try:
+            if (extra_path.is_absolute() and not extra_path.is_symlink()
+                    and extra_path.is_dir() and extra_path.resolve() != (root / '.claude').resolve()):
+                raw = _safe_read_file(extra_path / '.credentials.json', MAX_CRED_BYTES)
+                if raw is not None:
+                    creds = _extract_claude_oauth(json.loads(raw), now=now)
+                    if creds is not None and creds['hash'] not in seen:
+                        seen.add(creds['hash'])
+                        found.append(creds)
+        except (OSError, ValueError, TypeError):
+            pass
+    return found
 
 
 def fetch_claude_oauth_usage(token, timeout=8):
@@ -416,7 +308,7 @@ def fetch_claude_oauth_usage(token, timeout=8):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if getattr(resp, 'status', 200) != 200:
                 return None
-            raw = resp.read(262144)
+            raw = resp.read(MAX_META_BYTES)
         payload = json.loads(raw.decode('utf-8'))
         return payload if isinstance(payload, dict) else None
     except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException,
@@ -446,17 +338,241 @@ def parse_claude_oauth_usage(payload, at, account_hash, plan_fields=None):
     return row
 
 
-def current_claude_oauth(home=None, state_dir=None, skip_hashes=None):
-    """Fetch local Claude Code account quota unless already covered by TeamAI."""
+def current_claude_oauth(home=None, state_dir=None):
+    """Fetch standalone local Claude Code account quota."""
     creds = read_claude_oauth_credentials(home=home, state_dir=state_dir)
     if creds is None:
-        return None
-    if skip_hashes and creds['hash'] in skip_hashes:
         return None
     payload = fetch_claude_oauth_usage(creds['token'])
     if payload is None:
         return None
     return parse_claude_oauth_usage(payload, time.time(), creds['hash'], creds.get('plan_fields'))
+
+
+def current_claude_accounts(home=None, state_dir=None):
+    rows = []
+    for creds in read_all_claude_oauth_credentials(home=home, state_dir=state_dir):
+        payload = fetch_claude_oauth_usage(creds['token'])
+        if payload is None:
+            continue
+        row = parse_claude_oauth_usage(payload, time.time(), creds['hash'], creds.get('plan_fields'))
+        if row is not None:
+            rows.append(row)
+    return rows
+
+
+def _jwt_subject_hash(id_token):
+    """Extract a stable hashed identity from a JWT payload in memory. Never return raw claims."""
+    if not isinstance(id_token, str):
+        return None
+    parts = id_token.split('.')
+    if len(parts) != 3 or not parts[1]:
+        return None
+    try:
+        padded = parts[1] + '=' * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded.encode('ascii')).decode('utf-8'))
+        if not isinstance(claims, dict):
+            return None
+        for key in ('sub', 'email'):
+            val = claims.get(key)
+            if isinstance(val, str) and val.strip():
+                return digest('gemini-jwt-' + key + ':' + val.strip().lower())
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def _read_gemini_active_account_hash(gemini_dir):
+    raw = _safe_read_file(gemini_dir / 'google_accounts.json', MAX_META_BYTES)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+        active = data.get('active') if isinstance(data, dict) else None
+        if isinstance(active, str) and active.strip():
+            return digest('gemini-account:' + active.strip().lower())
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def _extract_gemini_oauth(raw, now=None, active_account_hash=None):
+    """Parse local Gemini CLI OAuth credentials in memory. Never persist or expose tokens."""
+    if not isinstance(raw, dict):
+        return None
+    token = raw.get('access_token')
+    if not _valid_token_str(token):
+        return None
+    expires = raw.get('expiry_date')
+    if expires is None:
+        expires = raw.get('expires_at')
+    if expires is None:
+        expires = raw.get('expiresAt')
+    if not _check_expiry(expires, now=now):
+        return None
+    jwt_hash = _jwt_subject_hash(raw.get('id_token'))
+    if jwt_hash:
+        account_hash, has_identity = jwt_hash, True
+    elif active_account_hash:
+        account_hash, has_identity = active_account_hash, True
+    else:
+        account_hash, has_identity = digest('gemini-oauth:local'), False
+    return dict(token=token, hash=account_hash, has_identity=has_identity)
+
+
+def read_gemini_oauth_credentials(home=None, now=None):
+    """Read local Gemini CLI OAuth credentials safely (no symlinks, size cap, expiry/NaN guard)."""
+    root = HOME if home is None else home
+    gemini_dir = root / '.gemini'
+    if gemini_dir.is_symlink() or not gemini_dir.is_dir():
+        return None
+    raw = _safe_read_file(gemini_dir / 'oauth_creds.json', MAX_CRED_BYTES)
+    if raw is None:
+        return None
+    try:
+        active_hash = _read_gemini_active_account_hash(gemini_dir)
+        return _extract_gemini_oauth(json.loads(raw), now=now, active_account_hash=active_hash)
+    except (ValueError, TypeError):
+        return None
+
+
+def _post_json(url, token, body, timeout=8):
+    data = json.dumps(body, allow_nan=False).encode('utf-8')
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            'Authorization': 'Bearer ' + token,
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'User-Agent': 'gemini-cli/1.0.0',
+        },
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, 'status', 200) != 200:
+                return None, getattr(resp, 'status', 0)
+            raw = resp.read(MAX_META_BYTES)
+        payload = json.loads(raw.decode('utf-8'))
+        return (payload if isinstance(payload, dict) else None), 200
+    except urllib.error.HTTPError as exc:
+        return None, getattr(exc, 'code', 0)
+    except (urllib.error.URLError, http.client.HTTPException,
+            OSError, ValueError, TypeError, TimeoutError):
+        return None, 0
+
+
+def fetch_gemini_oauth_quota(token, timeout=8):
+    """Read-only POST to Google Code Assist standard endpoints for Gemini CLI quota."""
+    deadline = time.monotonic() + timeout
+    load_body = dict(metadata=dict(
+        ideType='IDE_UNSPECIFIED',
+        platform='PLATFORM_UNSPECIFIED',
+        pluginType='GEMINI',
+    ))
+    load_resp, status = _post_json(
+        'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist',
+        token, load_body, timeout=timeout)
+    if status in (0, 401, 403):
+        return None
+    project_id = None
+    plan_fields = {}
+    if isinstance(load_resp, dict):
+        proj = load_resp.get('cloudaicompanionProject')
+        if isinstance(proj, str) and proj.strip():
+            project_id = proj.strip()
+        elif isinstance(proj, dict) and isinstance(proj.get('id'), str) and proj['id'].strip():
+            project_id = proj['id'].strip()
+        plan_fields = gemini_plan_fields(load_resp.get('currentTier') or load_resp.get('userTier'))
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    quota_body = dict(project=project_id) if project_id else {}
+    quota_resp, _ = _post_json(
+        'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota',
+        token, quota_body, timeout=remaining)
+    if quota_resp is None:
+        return None
+    return dict(payload=quota_resp, project_hash=digest('gemini-project:' + project_id) if project_id else None,
+                plan_fields=plan_fields)
+
+
+def _pick_conservative(candidates):
+    if not candidates:
+        return None
+    return min(candidates, key=lambda w: (w['left'], -(w['reset'] if w['reset'] is not None else -1)))
+
+
+def parse_gemini_oauth_quota(payload, at, account_hash, plan_fields=None):
+    """Keep only allowlisted Gemini quota windows and plan metadata."""
+    if not isinstance(payload, dict):
+        return None
+    short_candidates = []
+    week_candidates = []
+
+    def inspect_bucket(bucket):
+        if not isinstance(bucket, dict):
+            return
+        frac = bucket.get('remainingFraction')
+        if not number(frac, 1.0):
+            return
+        model_id = bucket.get('modelId')
+        if isinstance(model_id, str):
+            m_low = model_id.strip().lower()
+            if any(other in m_low for other in ('claude', 'gpt', 'openai', 'anthropic')):
+                return
+        used = round((1.0 - float(frac)) * 100.0, 9)
+        item = window(used, epoch(bucket.get('resetTime')))
+        if item is None:
+            return
+        hints = ' '.join(str(bucket.get(k) or '') for k in ('window', 'bucketId', 'displayName')).lower()
+        if 'week' in hints or '7d' in hints:
+            week_candidates.append(item)
+        else:
+            short_candidates.append(item)
+
+    groups = payload.get('groups')
+    if isinstance(groups, list):
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            gname = str(group.get('displayName') or group.get('name') or '').lower()
+            if gname and 'gemini' not in gname:
+                continue
+            gbuckets = group.get('buckets')
+            if isinstance(gbuckets, list):
+                for b in gbuckets:
+                    inspect_bucket(b)
+    buckets = payload.get('buckets')
+    if isinstance(buckets, list):
+        for b in buckets:
+            inspect_bucket(b)
+
+    short = _pick_conservative(short_candidates)
+    week = _pick_conservative(week_candidates)
+    if short is None and week is None:
+        return None
+    row = dict(at=at, service='Gemini', sourceLabel='Gemini CLI',
+               _hash=account_hash, short=short, week=week)
+    if isinstance(plan_fields, dict) and 'geminiPlan' in plan_fields:
+        row['geminiPlan'] = plan_fields['geminiPlan']
+    return row
+
+
+def current_gemini_oauth(home=None, now=None):
+    """Fetch standalone local Gemini CLI account quota."""
+    creds = read_gemini_oauth_credentials(home=home, now=now)
+    if creds is None:
+        return None
+    fetched = fetch_gemini_oauth_quota(creds['token'])
+    if fetched is None:
+        return None
+    account_hash = creds['hash']
+    if not creds.get('has_identity') and fetched.get('project_hash'):
+        account_hash = fetched['project_hash']
+    return parse_gemini_oauth_quota(
+        fetched['payload'], time.time(), account_hash, fetched.get('plan_fields'))
 
 
 LEADING_CONTAINERS = frozenset({
@@ -466,11 +582,15 @@ LEADING_CONTAINERS = frozenset({
 })
 
 
-def model_label(model, claude):
+def model_label(model, provider):
     if not isinstance(model, str):
         return None
     raw = model.strip().lower()
-    if not claude:
+    if provider is True:
+        provider = 'claude'
+    elif provider is False:
+        provider = 'codex'
+    if provider == 'codex':
         if raw == 'gpt-6.3-astra':
             return 'Astra 6.3'
         if raw.startswith('gpt-5'):
@@ -479,6 +599,28 @@ def model_label(model, claude):
             return 'GPT'
         if raw.startswith(('o3', 'o4')):
             return raw[:2].upper()
+        return None
+    if provider == 'gemini':
+        if raw.startswith('gemini-2.5-pro'):
+            return 'Gemini 2.5 Pro'
+        if raw.startswith('gemini-2.5-flash-lite'):
+            return 'Gemini 2.5 Flash-Lite'
+        if raw.startswith('gemini-2.5-flash'):
+            return 'Gemini 2.5 Flash'
+        if raw.startswith('gemini-2.0-flash-lite'):
+            return 'Gemini 2.0 Flash-Lite'
+        if raw.startswith('gemini-2.0-flash'):
+            return 'Gemini 2.0 Flash'
+        if raw.startswith(('gemini-3.5-pro', 'gemini-3-5-pro')):
+            return 'Gemini 3.5 Pro'
+        if raw.startswith(('gemini-3.5-flash', 'gemini-3-5-flash')):
+            return 'Gemini 3.5 Flash'
+        if raw.startswith(('gemini-3-pro', 'gemini-3.0-pro')):
+            return 'Gemini 3 Pro'
+        if raw.startswith(('gemini-3-flash', 'gemini-3.0-flash')):
+            return 'Gemini 3 Flash'
+        if 'gemini' in raw:
+            return 'Gemini'
         return None
     known = {
         'claude-opus-5-5': 'Opus 5.5',
@@ -614,6 +756,25 @@ def project_from_claude_dir(dir_name, current_user=None):
     return sanitize_candidate(raw, blocked)
 
 
+def project_from_gemini_dir(proj_dir, current_user=None):
+    """Resolve a safe basename project name for a ~/.gemini/tmp/<dir> folder."""
+    raw_root = _safe_read_file(proj_dir / '.project_root', 4096)
+    if raw_root is not None:
+        try:
+            lines = raw_root.decode('utf-8').splitlines()
+            text = lines[0].strip() if lines else ''
+            if text.startswith('/'):
+                # Explicit absolute .project_root is authoritative; never bypass privacy rejection via proj_dir.name.
+                return project_from_cwd(text, current_user=current_user)
+        except UnicodeDecodeError:
+            pass
+    slug = proj_dir.name
+    if re.fullmatch(r'[0-9a-fA-F]{64}', slug):
+        return None
+    blocked = {current_user.lower()} if isinstance(current_user, str) and current_user else set()
+    return sanitize_candidate(slug, blocked)
+
+
 def safe_project_name(cwd, dir_name, session_hash, current_user=None):
     user = HOME.name if current_user is None else current_user
     name = project_from_cwd(cwd, current_user=user)
@@ -625,32 +786,93 @@ def safe_project_name(cwd, dir_name, session_hash, current_user=None):
     return '세션 ' + session_hash[:8]
 
 
+def _normalize_gemini_tokens(msg):
+    """Extract and validate Gemini token counts from CLI `tokens` or API `usageMetadata`."""
+    def opt_count(mapping, key):
+        val = mapping.get(key)
+        return 0 if val is None else val
+
+    raw = msg.get('tokens')
+    if isinstance(raw, dict) and 'input' in raw and 'output' in raw:
+        fields = {
+            'input_tokens': raw.get('input'),
+            'output_tokens': raw.get('output'),
+            'cached_input_tokens': opt_count(raw, 'cached'),
+            'thoughts_tokens': opt_count(raw, 'thoughts'),
+            'tool_tokens': opt_count(raw, 'tool'),
+        }
+    else:
+        meta = msg.get('usageMetadata')
+        if not isinstance(meta, dict):
+            return None
+        if 'promptTokenCount' not in meta or 'candidatesTokenCount' not in meta:
+            return None
+        fields = {
+            'input_tokens': meta.get('promptTokenCount'),
+            'output_tokens': meta.get('candidatesTokenCount'),
+            'cached_input_tokens': opt_count(meta, 'cachedContentTokenCount'),
+            'thoughts_tokens': opt_count(meta, 'thoughtsTokenCount'),
+            'tool_tokens': opt_count(meta, 'toolUsePromptTokenCount'),
+        }
+    for val in fields.values():
+        if type(val) is not int or not 0 <= val <= 10**10:
+            return None
+    if fields['cached_input_tokens'] > fields['input_tokens']:
+        return None
+    return fields
+
+
 def price(model, u):
-    def count(data, key):
-        n = data[key]
+    def count(data, key, default=None):
+        n = data.get(key, default) if default is not None else data[key]
         if type(n) != int or not 0 <= n <= 10**10:
             raise ValueError()
         return n
     try:
+        if not isinstance(model, str):
+            return None
+        raw = model.strip().lower()
         i, o = count(u, 'input_tokens'), count(u, 'output_tokens')
-        if model == 'gpt-6.3-astra':
+        if raw == 'gpt-6.3-astra':
             c = count(u, 'cached_input_tokens')
             if c > i or u.get('cache_write_input_tokens', 0) != 0:
-                return
+                return None
             a, b, r = (8, 40, .4) if i <= 272000 else (16, 60, .8)
-            return ((i-c)*a + o*b + c*r)/1e6
+            return ((i - c) * a + o * b + c * r) / 1e6
+        if raw.startswith('gemini-'):
+            c = count(u, 'cached_input_tokens', 0)
+            th = count(u, 'thoughts_tokens', 0)
+            tl = count(u, 'tool_tokens', 0)
+            if c > i:
+                return None
+            prompt = i + tl
+            if raw == 'gemini-2.5-pro' or raw.startswith('gemini-2.5-pro-'):
+                a, b, r = (1.25, 10.0, 0.125) if prompt <= 200000 else (2.50, 15.0, 0.25)
+            elif raw == 'gemini-2.5-flash-lite' or raw.startswith('gemini-2.5-flash-lite-'):
+                a, b, r = (0.10, 0.40, 0.01)
+            elif raw == 'gemini-2.5-flash' or raw.startswith('gemini-2.5-flash-'):
+                a, b, r = (0.30, 2.50, 0.03)
+            elif raw == 'gemini-2.0-flash-lite' or raw.startswith('gemini-2.0-flash-lite-'):
+                if c > 0:
+                    return None
+                a, b, r = (0.075, 0.30, 0.0)
+            elif raw == 'gemini-2.0-flash' or raw.startswith('gemini-2.0-flash-'):
+                a, b, r = (0.10, 0.40, 0.025)
+            else:
+                return None
+            return ((i - c + tl) * a + (o + th) * b + c * r) / 1e6
         c = count(u, 'cache_read_input_tokens')
         w = count(u, 'cache_creation_input_tokens')
-        haiku = (.1, .5, .01) if i+c+w <= 100000 else (.5, 2.5, .05)
+        haiku = (.1, .5, .01) if i + c + w <= 100000 else (.5, 2.5, .05)
         a, b, r = {'claude-haiku-5-5': haiku, 'claude-opus-5-5': (4, 20, .2), 'claude-sonnet-5-5': (2, 10, .1),
                    'claude-opus-5': (5, 25, .5), 'claude-opus-4-8': (5, 25, .5),
-                   'claude-sonnet-4-6': (3, 15, .3)}[model]
+                   'claude-sonnet-4-6': (3, 15, .3)}[raw]
         hour = count(u['cache_creation'], 'ephemeral_1h_input_tokens') if w else 0
-        if w and hour+count(u['cache_creation'], 'ephemeral_5m_input_tokens') != w:
-            return
-        return (a*(i+1.25*(w-hour)+2*hour) + b*o + c*r)/1e6
+        if w and hour + count(u['cache_creation'], 'ephemeral_5m_input_tokens') != w:
+            return None
+        return (a * (i + 1.25 * (w - hour) + 2 * hour) + b * o + c * r) / 1e6
     except (KeyError, ValueError, TypeError):
-        return
+        return None
 
 
 def quota(limits, t):
@@ -666,28 +888,41 @@ def quota(limits, t):
 
 def audit_counts(stats, provider, u, amount):
     # No identifiers, timestamps, model strings, paths or other source fields.
-    stats[provider+'_events'] += 1
+    stats[provider + '_events'] += 1
     if amount is None:
-        stats[provider+'_excluded'] += 1
+        stats[provider + '_excluded'] += 1
         return
-    stats[provider+'_usd'] += amount
-    stats[provider+'_output'] += u['output_tokens']
+    stats[provider + '_usd'] += amount
+    stats[provider + '_output'] += u['output_tokens']
     if provider == 'codex':
-        stats['codex_uncached'] += u['input_tokens']-u['cached_input_tokens']
+        stats['codex_uncached'] += u['input_tokens'] - u['cached_input_tokens']
         stats['codex_read'] += u['cached_input_tokens']
+    elif provider == 'gemini':
+        stats['gemini_uncached'] += u['input_tokens'] - u.get('cached_input_tokens', 0) + u.get('tool_tokens', 0)
+        stats['gemini_read'] += u.get('cached_input_tokens', 0)
+        stats['gemini_thoughts'] += u.get('thoughts_tokens', 0)
     else:
         stats['claude_uncached'] += u['input_tokens']
         stats['claude_read'] += u['cache_read_input_tokens']
         w = u['cache_creation_input_tokens']
         h = u['cache_creation']['ephemeral_1h_input_tokens'] if w else 0
-        stats['claude_write_5m'] += w-h
+        stats['claude_write_5m'] += w - h
         stats['claude_write_1h'] += h
 
 
-def token_count(claude, counts):
+def token_count(provider, counts):
+    if provider is True:
+        provider = 'claude'
+    elif provider is False:
+        provider = 'codex'
+    if provider == 'gemini':
+        keys = ('input_tokens', 'output_tokens', 'thoughts_tokens', 'tool_tokens')
+        if any(type(counts.get(k, 0)) is not int or not 0 <= counts.get(k, 0) <= 10**10 for k in keys):
+            return None
+        return sum(counts.get(k, 0) for k in keys)
     # Codex input already contains cache hits. Claude's cache fields are disjoint.
     keys = ['input_tokens', 'output_tokens']
-    if claude:
+    if provider == 'claude':
         keys.extend(['cache_creation_input_tokens', 'cache_read_input_tokens'])
     if any(type(counts.get(k)) is not int or not 0 <= counts[k] <= 10**10 for k in keys):
         return None
@@ -718,66 +953,65 @@ def quota_account(payload, limits):
     return None
 
 
-def relay_key(instant, payload, source):
-    """In-memory equality for token-count copies missing only the route marker."""
-    if source not in ('', 'teamai'):
-        return None
-    info, limits = payload.get('info'), payload.get('rate_limits')
-    last = info.get('last_token_usage') if isinstance(info, dict) else None
-    # A timestamp and cumulative count alone cannot prove common provenance.
-    if not ((isinstance(last, dict) and 'input_tokens' in last and 'output_tokens' in last)
-            or (isinstance(limits, dict) and any(isinstance(limits.get(k), dict)
-                                                for k in ('primary', 'secondary')))):
-        return None
-    body = {k: v for k, v in payload.items() if k != 'usage_source'}
-    return instant, hashlib.sha256(json.dumps(body, sort_keys=True, separators=(',', ':')).encode()).digest()
-
-
 def scan(home, now, audit=None, sessions_out=None):
     start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
     today = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    period = now.date()-dt.timedelta(days=83)
+    period = now.date() - dt.timedelta(days=83)
     cutoff = dt.datetime.combine(period, dt.time.min, tzinfo=now.tzinfo).timestamp()
     thirty_days_ago = now.timestamp() - 30 * 86400
     current_user = home.name
     records, quotas, quota_times = {}, {}, {}
-    claude_session_names, codex_session_names = {}, {}
-    relays, readings, replay_times = set(), [], {}
+    claude_session_names, codex_session_names, gemini_session_names = {}, {}, {}
+    readings = []
     quota_start = min(start, now.timestamp() - 7 * 86400)
     # A repeated session total may also be the only event copied to another
     # session. Resolve all links before pricing, independently of file order.
     parent, copies, candidates = {}, {}, []
+
     def root_of(key):
         parent.setdefault(key, key)
         while parent[key] != key:
             parent[key] = parent[parent[key]]
             key = parent[key]
         return key
+
     def link(key, fingerprint):
         other = copies.setdefault(fingerprint, key)
         parent[root_of(key)] = root_of(other)
+
     baseline = {}
+
     def before(provider, when, name, counts):
         if audit is not None and when >= today:
             value = price(name, counts)
-            audit[provider+'_before_events'] += 1
+            audit[provider + '_before_events'] += 1
             if value is not None:
-                audit[provider+'_before_usd'] += value
+                audit[provider + '_before_usd'] += value
+
+    def provider_of(key):
+        tag = key[0]
+        if tag == 'a':
+            return 'claude'
+        if tag == 'g':
+            return 'gemini'
+        return 'codex'
+
     def record(key, when, name, counts, sess=None):
+        provider = provider_of(key)
         amount = price(name, counts)
         if audit is not None and when >= today:
             if key in records and records[key][2] is not None:
                 audit.subtract(records[key][2])
             stats = Counter()
-            audit_counts(stats, 'claude' if key[0] == 'a' else 'codex', counts, amount)
+            audit_counts(stats, provider, counts, amount)
             audit.update(stats)
         else:
             stats = None
-        is_claude = key[0] == 'a'
-        records[key] = when, amount, stats, token_count(is_claude, counts), sess, model_label(name, is_claude)
+        records[key] = when, amount, stats, token_count(provider, counts), sess, model_label(name, provider)
+
     for root in ('.claude/projects', '.codex/sessions', '.codex/archived_sessions'):
         claude = root.startswith('.claude')
-        root_path = home/root
+        root_path = home / root
         for file in root_path.rglob('*.jsonl'):
             model = session = None
             project_dir = None
@@ -790,6 +1024,8 @@ def scan(home, now, audit=None, sessions_out=None):
                     project_dir = None
             file_stem = file.stem
             try:
+                if file.is_symlink():
+                    continue
                 if claude and file.stat().st_mtime < cutoff:
                     continue
                 with file.open('rb') as stream:
@@ -842,35 +1078,19 @@ def scan(home, now, audit=None, sessions_out=None):
                                         record(key, t, m.get('model'), m['usage'], sess=s_hash)
                             elif not claude and p['type'] == 'token_count':
                                 instant = (t, remainder)
-                                source = p.get('usage_source')
-                                source = source.strip().lower() if isinstance(source, str) else ''
-                                relay = source == 'teamai'
-                                exact = relay_key(instant, p, source) if t >= cutoff else None
-                                if relay and exact is not None:
-                                    relays.add(exact)
                                 limits = p.get('rate_limits')
                                 account = quota_account(p, limits) if isinstance(limits, dict) else None
-                                direct = source == 'direct' or account is not None
                                 info = p.get('info')
                                 totals = info.get('total_token_usage') if isinstance(info, dict) else None
                                 total = totals.get('total_tokens') if isinstance(totals, dict) else None
                                 key = ('o', session, total) if session and type(total) is int and total > 0 else None
-                                proof = None if source == 'direct' else (exact, key, account, instant)
-                                if (not relay and session and t >= quota_start and isinstance(limits, dict)
+                                if (session and t >= quota_start and isinstance(limits, dict)
                                         and limits.get('limit_id') == 'codex'):
-                                    readings.append((instant, account, quota(limits, t), proof))
+                                    readings.append((instant, account, quota(limits, t)))
                                 if key is None:
                                     continue
-                                if relay:
-                                    times = replay_times.setdefault(key, {})
-                                    times[account] = min(instant, times.get(account, instant))
-                                # Even excluded usage constrains later increases in this
-                                # session. Never price a relay observation itself.
                                 if t < cutoff:
                                     baseline[session] = max(baseline.get(session, 0), total)
-                                    continue
-                                if relay:
-                                    candidates.append((instant, key, None, None, True, proof, False))
                                     continue
                                 last = info.get('last_token_usage')
                                 counts = None
@@ -881,26 +1101,120 @@ def scan(home, now, audit=None, sessions_out=None):
                                             and 0 < last['total_tokens'] == last['input_tokens'] + last['output_tokens']):
                                         counts = {k: last.get(k) for k in (*fields, 'cached_input_tokens')}
                                         counts['cache_write_input_tokens'] = last.get('cache_write_input_tokens', 0)
-                                candidates.append((instant, key, model, counts, False, proof, direct))
+                                candidates.append((instant, key, model, counts))
                         except (ValueError, TypeError, AttributeError, KeyError):
                             continue
             except OSError:
                 continue
-    # Resolve routes only after reading all files, before selecting newest quotas
-    # or linking ordinary copies. A filtered newer quota must not erase a valid one.
-    def copied(proof):
-        if proof is None:
-            return False
-        exact, key, account, instant = proof
-        if exact in relays:
-            return True
-        # A session total identifies a call even if a later report changes
-        # ancillary fields. Require an actual relay at or before this report.
-        return any(first <= instant and (not owner or not account or owner == account)
-                   for owner, first in replay_times.get(key, {}).items())
-    for instant, account, row, proof in readings:
-        if copied(proof):
-            continue
+
+    # Scan Gemini CLI local chat logs (~/.gemini/tmp/*/chats/*.json & *.jsonl)
+    gemini_tmp = home / '.gemini/tmp'
+    if gemini_tmp.is_dir() and not gemini_tmp.is_symlink():
+        try:
+            proj_dirs = sorted(gemini_tmp.iterdir(), key=lambda p: p.name)
+        except OSError:
+            proj_dirs = []
+        for proj_dir in proj_dirs:
+            if proj_dir.is_symlink() or not proj_dir.is_dir():
+                continue
+            chats_dir = proj_dir / 'chats'
+            if chats_dir.is_symlink() or not chats_dir.is_dir():
+                continue
+            dir_project = project_from_gemini_dir(proj_dir, current_user=current_user)
+            try:
+                chat_files = [
+                    f for f in chats_dir.rglob('*')
+                    if not f.is_symlink() and f.is_file() and f.suffix in ('.json', '.jsonl')
+                ]
+            except OSError:
+                chat_files = []
+            for file in chat_files:
+                try:
+                    st = file.stat()
+                    if st.st_mtime < cutoff or st.st_size > MAX_SESSION_BYTES:
+                        continue
+                except OSError:
+                    continue
+
+                def ingest_gemini_msg(msg, s_hash, default_model=None, cwd_hint=None):
+                    if not isinstance(msg, dict):
+                        return
+                    mtype = str(msg.get('type') or '').lower()
+                    role = str(msg.get('role') or '').lower()
+                    if mtype not in ('gemini', 'model') and role != 'model':
+                        return
+                    counts = _normalize_gemini_tokens(msg)
+                    if counts is None:
+                        return
+                    t = epoch(msg.get('timestamp'))
+                    if not t or t < cutoff or t > now.timestamp():
+                        return
+                    m_name = msg.get('model') if isinstance(msg.get('model'), str) else default_model
+                    raw_cwd = cwd_hint if isinstance(cwd_hint, str) and cwd_hint.strip() else msg.get('cwd')
+                    if isinstance(raw_cwd, str) and raw_cwd.strip():
+                        cname = project_from_cwd(raw_cwd, current_user=current_user)
+                        gemini_session_names[s_hash] = cname if cname else None
+                    elif s_hash not in gemini_session_names and dir_project:
+                        gemini_session_names[s_hash] = dir_project
+                    msg_id = msg.get('id')
+                    if isinstance(msg_id, str) and msg_id.strip():
+                        key = ('g', s_hash, msg_id.strip())
+                    else:
+                        key = ('g', s_hash, str(msg.get('timestamp')), str(m_name or ''),
+                               counts['input_tokens'], counts['output_tokens'],
+                               counts['cached_input_tokens'], counts['thoughts_tokens'], counts['tool_tokens'])
+                    before('gemini', t, m_name, counts)
+                    if key in records and audit is not None and t >= today:
+                        audit['gemini_duplicates'] += 1
+                    if key not in records or records[key][0] <= t:
+                        record(key, t, m_name, counts, sess=s_hash)
+
+                if file.suffix == '.json':
+                    raw_bytes = _safe_read_file(file, MAX_SESSION_BYTES)
+                    if raw_bytes is None:
+                        continue
+                    try:
+                        doc = json.loads(raw_bytes)
+                        if not isinstance(doc, dict):
+                            continue
+                        raw_sid = doc.get('sessionId')
+                        s_hash = (digest(raw_sid.strip()) if isinstance(raw_sid, str) and raw_sid.strip()
+                                  else digest('gemini-file:' + proj_dir.name + ':' + file.stem))
+                        cwd_hint = doc.get('cwd') or doc.get('projectRoot')
+                        default_model = doc.get('model') if isinstance(doc.get('model'), str) else None
+                        msgs = doc.get('messages')
+                        if isinstance(msgs, list):
+                            for msg in msgs:
+                                ingest_gemini_msg(msg, s_hash, default_model=default_model, cwd_hint=cwd_hint)
+                    except (ValueError, TypeError, AttributeError):
+                        continue
+                else:
+                    try:
+                        s_hash = digest('gemini-file:' + proj_dir.name + ':' + file.stem)
+                        cwd_hint = None
+                        default_model = None
+                        with file.open('rb') as stream:
+                            for line in stream:
+                                try:
+                                    entry = json.loads(line)
+                                    if not isinstance(entry, dict):
+                                        continue
+                                    raw_sid = entry.get('sessionId')
+                                    if isinstance(raw_sid, str) and raw_sid.strip():
+                                        s_hash = digest(raw_sid.strip())
+                                    if isinstance(entry.get('cwd'), str):
+                                        cwd_hint = entry['cwd']
+                                    elif isinstance(entry.get('projectRoot'), str):
+                                        cwd_hint = entry['projectRoot']
+                                    if isinstance(entry.get('model'), str) and entry.get('type') not in ('gemini', 'model'):
+                                        default_model = entry['model']
+                                    ingest_gemini_msg(entry, s_hash, default_model=default_model, cwd_hint=cwd_hint)
+                                except (ValueError, TypeError, AttributeError):
+                                    continue
+                    except OSError:
+                        continue
+
+    for instant, account, row in readings:
         if account not in quota_times or instant > quota_times[account]:
             quotas[account], quota_times[account] = row, instant
         elif instant == quota_times[account]:
@@ -910,17 +1224,9 @@ def scan(home, now, audit=None, sessions_out=None):
                     previous.pop(name, None)
 
     high, increases, groups = baseline.copy(), {}, {}
-    def order(candidate):
-        instant, key, _, _, relay, proof, direct = candidate
-        # Retain an independent identified call at a tied cumulative count.
-        priority = 1 if relay or copied(proof) else (0 if direct else 2)
-        return instant, key[2], priority
     accepted = []
-    for instant, key, model, counts, relay, proof, _ in sorted(candidates, key=order):
+    for instant, key, model, counts in sorted(candidates, key=lambda c: (c[0], c[1][2])):
         _, session, total = key
-        if relay or copied(proof):
-            high[session] = max(total, high.get(session, 0))
-            continue
         link(key, (instant, total))
         if counts is not None:
             before('codex', instant[0], model, counts)
@@ -965,17 +1271,19 @@ def scan(home, now, audit=None, sessions_out=None):
     def cost(since):
         amounts = [v for t, v, _, _, _, _ in records.values() if t >= since and v is not None]
         return math.fsum(amounts) if amounts else None
+
     daily = {}
     for t, _, _, count, _, _ in records.values():
         if count is not None:
             day = dt.datetime.fromtimestamp(t, now.tzinfo).date().isoformat()
             daily[day] = daily.get(day, 0) + count
+
     if sessions_out is not None:
         acc_map = {}
         for key, (t, amount, _, count, sess, m_label) in records.items():
             if count is None or sess is None or t < thirty_days_ago or t > now.timestamp():
                 continue
-            provider = 'claude' if key[0] == 'a' else 'codex'
+            provider = provider_of(key)
             skey = (provider, sess)
             acc = acc_map.get(skey)
             if acc is None:
@@ -993,6 +1301,11 @@ def scan(home, now, audit=None, sessions_out=None):
                     acc['latest_at'] = t
                     acc['latest_model'] = m_label
         result_sessions = []
+        names_by_provider = {
+            'claude': claude_session_names,
+            'codex': codex_session_names,
+            'gemini': gemini_session_names,
+        }
         for (provider, sess), acc in acc_map.items():
             if acc['models']:
                 best_model = min(
@@ -1001,8 +1314,7 @@ def scan(home, now, audit=None, sessions_out=None):
                 )[0]
             else:
                 best_model = acc['latest_model']
-            names_dict = claude_session_names if provider == 'claude' else codex_session_names
-            proj = names_dict.get(sess) or ('세션 ' + sess[:8])
+            proj = names_by_provider[provider].get(sess) or ('세션 ' + sess[:8])
             result_sessions.append(dict(
                 id=provider + ':' + sess,
                 provider=provider,
@@ -1015,6 +1327,7 @@ def scan(home, now, audit=None, sessions_out=None):
             ))
         result_sessions.sort(key=lambda s: (-s['lastActiveAt'], -s['tokens'], s['id']))
         sessions_out.extend(result_sessions)
+
     return dict(at=now.timestamp(), day=cost(today), month=cost(start), daily=daily), [
         dict(quotas[k], _hash=k) if k else dict(quotas[k], accountUnverified=True)
         for k in sorted(quotas, key=lambda key: (key is None, key))]
@@ -1022,11 +1335,11 @@ def scan(home, now, audit=None, sessions_out=None):
 
 def cli_environment(binary):
     # Finder launches with a minimal PATH. Prefer the existing local mise install.
-    node = HOME/'.local/share/mise/installs/node'
+    node = HOME / '.local/share/mise/installs/node'
     bins = sorted(node.glob('*/bin'), key=lambda p: p.stat().st_mtime, reverse=True) if node.is_dir() else []
-    paths = [str(p) for p in bins if (p/binary).is_file()]
+    paths = [str(p) for p in bins if (p / binary).is_file()]
     env = os.environ.copy()
-    env['PATH'] = os.pathsep.join(paths + [str(HOME/'.local/bin'), '/opt/homebrew/bin', '/usr/local/bin',
+    env['PATH'] = os.pathsep.join(paths + [str(HOME / '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin',
                                           '/usr/bin', '/bin'] + [p for p in env.get('PATH', '').split(os.pathsep)
                                                                if os.path.isabs(p)])
     if binary == 'codex':
@@ -1044,8 +1357,8 @@ def cli_quota(result, at):
             or not isinstance(limits, dict) or limits.get('limitId') != 'codex'):
         return None
     row = dict(at=at, _hash=digest(account), cliSnapshot=True)
-    plans = {'free':'Free', 'go':'Go', 'plus':'Plus', 'pro':'Pro', 'team':'Team',
-             'business':'Business', 'enterprise':'Enterprise', 'edu':'Edu'}
+    plans = {'free': 'Free', 'go': 'Go', 'plus': 'Plus', 'pro': 'Pro', 'team': 'Team',
+             'business': 'Business', 'enterprise': 'Enterprise', 'edu': 'Edu'}
     plan = limits.get('planType')
     if isinstance(plan, str) and plan in plans:
         row['codexPlan'] = plans[plan]
@@ -1074,16 +1387,18 @@ def cli_read(env, timeout=12):
                           stderr=subprocess.DEVNULL, bufsize=0) as proc:
         try:
             pending = bytearray()
+
             def send(message):
-                proc.stdin.write(json.dumps(message).encode()+b'\n')
+                proc.stdin.write(json.dumps(message).encode() + b'\n')
+
             def receive(request):
                 while True:
                     while 10 not in pending:
-                        left = deadline-time.monotonic()
+                        left = deadline - time.monotonic()
                         if left <= 0 or not select.select([proc.stdout], [], [], left)[0]:
                             raise TimeoutError()
                         chunk = os.read(proc.stdout.fileno(), 65536)
-                        if not chunk or len(pending)+len(chunk) > 1048576:
+                        if not chunk or len(pending) + len(chunk) > MAX_CRED_BYTES:
                             raise ValueError()
                         pending.extend(chunk)
                     line, _, pending_tail = pending.partition(b'\n')
@@ -1097,8 +1412,9 @@ def cli_read(env, timeout=12):
                         if 'error' in reply or not isinstance(reply.get('result'), dict):
                             raise ValueError()
                         return reply['result']
+
             send(dict(id=1, method='initialize', params=dict(
-                clientInfo=dict(name='usageboard', title='UsageBoard', version='1.0'), capabilities=None)))
+                clientInfo=dict(name='usageboard', title='UsageBoard', version='1.1'), capabilities=None)))
             receive(1)
             send(dict(method='initialized', params={}))
             send(dict(id=2, method='account/rateLimits/read', params=dict(excludeResetCreditDetails=True)))
@@ -1130,87 +1446,7 @@ def with_current_quota(rows, current):
     return [r for r in rows if '_hash' in r and r['_hash'] != current['_hash']] + [current]
 
 
-def team_payload(*, partial=False):
-    try:
-        env = cli_environment('teamai')
-        mode = 'partial' if partial else 'full'
-        raw = subprocess.run(['teamai', 'usage', '--json', '--redact', mode],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=45,
-                             check=True, env=env).stdout
-        payload = json.loads(raw)
-        return payload if isinstance(payload, dict) else {}
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
-        return {}
-
-
-def team_rows(bindings, payload=None):
-    if payload is None:
-        payload = team_payload()
-    providers = {'claude': payload.get('providers', {}).get('claude'),
-                 'gemini': payload.get('gemini')}
-    return team(providers, STATE/'aliases.json', bindings)
-
-
-# Only already-masked labels from TeamAI. Never construct a mask from raw text.
-MASK = re.compile(r'([A-Za-z0-9_+-]{2}•{1,60}[A-Za-z0-9]@[A-Za-z0-9-]{2}•{1,60}\.[A-Za-z]{2,12})(?: \(Team\))?')
-
-
-def masked_slots(providers, directory):
-    try:
-        registry = load_registry(directory/'display-codes.json')
-    except (OSError, KeyError, ValueError, AttributeError, TypeError):
-        return {}
-    try:
-        path = directory/'aliases.json'
-        slots = json.loads(path.read_bytes())
-        if (not isinstance(slots, dict) or not slots
-                or any(not re.fullmatch('[0-9a-f]{64}', k) or type(v) is not int for k, v in slots.items())
-                or sorted(slots.values()) != list(range(1, 7))):
-            return {}
-        if digest(json.dumps(slots, sort_keys=True)) != path.with_suffix('.check').read_text():
-            return {}
-        accounts = providers['claude']['accounts']
-        if not isinstance(accounts, list):
-            return {}
-        ids = Counter(a['id'] for a in accounts if isinstance(a.get('id'), str))
-        candidates = []
-        for account in accounts:
-            identity = account.get('id')
-            label = account.get('label')
-            match = MASK.fullmatch(label) if isinstance(label, str) else None
-            if not match or not isinstance(identity, str) or not identity:
-                continue
-            candidates.append((identity, match[1], account))
-        labels = Counter(label.casefold() for _, label, _ in candidates)
-        verified = {}
-        for identity, label, account in candidates:
-            slot = slots.get(digest(identity))
-            if (slot is None or ids[identity] != 1 or labels[label.casefold()] != 1
-                    or account.get('enabled') is False or account.get('error') or account.get('measureError')):
-                continue
-            plan = 'default_claude_max_' + ('20x' if slot == 6 else '5x')
-            if len(identity) != 73 or account.get('plan') != plan:
-                continue
-            index = str(slot-1)
-            entry = registry.get('claude:' + digest(identity))
-            if entry:
-                verified[index + ':' + entry['generation']] = label
-        return verified
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return {}
-
-
-def send_masks():
-    # Only a private subprocess pipe. Never write labels to a terminal or file.
-    if not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (0, 1)):
-        return
-    if sys.stdin.buffer.read(8) != b'display\n':
-        return
-    providers = team_payload(partial=True).get('providers', {})
-    sys.stdout.buffer.write(json.dumps(masked_slots(providers, STATE)).encode())
-
-
-def codex_slots(rows, path, bindings=None, base=7):
+def codex_slots(rows, path, bindings=None, base=0):
     if not rows:
         return []
     slots = json.loads(path.read_bytes()) if path.exists() else {}
@@ -1245,7 +1481,7 @@ def load_registry(path):
 def bind_rows(rows, codex, bindings, path, codex_base=None):
     entries = load_registry(path)
     used = {entry['code'] for entry in entries.values()}
-    names = path.parent/'Menu/names.json'
+    names = path.parent / 'Menu/names.json'
     manual = set()
     if names.exists():
         try:
@@ -1271,53 +1507,44 @@ def bind_rows(rows, codex, bindings, path, codex_base=None):
         changed = True
     if changed:
         atomic(path, entries)
-    offset = max(7, len(rows)) if codex_base is None else codex_base
-    for i, row in list(enumerate(rows)) + [(offset+r['slot'], r) for r in codex]:
+    offset = len(rows) if codex_base is None else codex_base
+    for i, row in list(enumerate(rows)) + [(offset + r['slot'], r) for r in codex]:
         if row is not None and i in bindings:
             entry = entries[bindings[i]]
             row.update(code=entry['code'], generation=entry['generation'])
 
 
 def local(*, read_cli=False):
+    rows = []
     bindings = {}
-    payload = {}
-    seen_hashes = set()
-    legacy_mapping = {}
-    try:
-        payload = team_payload()
-        providers = {'claude': payload.get('providers', {}).get('claude'),
-                     'gemini': payload.get('gemini')}
-        rows, seen_hashes, legacy_mapping = dynamic_team(providers, STATE, bindings)
-    except Exception:
-        rows = []
-    # Only query standalone Claude Code OAuth when TeamAI did not already return Claude accounts.
-    has_team_claude = any(r is not None and r.get('service') == 'Claude' for r in rows)
-    if read_cli and not has_team_claude:
+    if read_cli:
         try:
-            oauth_row = current_claude_oauth(HOME, STATE, skip_hashes=seen_hashes)
-            if oauth_row is not None:
-                h = oauth_row.pop('_hash')
-                if h in legacy_mapping and len(rows) >= 6 and rows[legacy_mapping[h] - 1] is None:
-                    slot_idx = legacy_mapping[h] - 1
-                    oauth_row['fixedSlot'] = slot_idx
-                    oauth_row['claudeTier'] = 'Max' if slot_idx == 5 else 'Team'
-                    rows[slot_idx] = oauth_row
-                    bindings[slot_idx] = 'claude:' + h
-                else:
-                    if legacy_mapping:
-                        idx = len(rows)
-                        rows.append(oauth_row)
-                        bindings[idx] = 'claude:' + h
-                    else:
-                        insert_at = next(
-                            (i for i, r in enumerate(rows) if r is not None and r.get('service') == 'Gemini'),
-                            len(rows))
-                        rows.insert(insert_at, oauth_row)
-                        shifted = {k + 1 if k >= insert_at else k: v for k, v in bindings.items()}
-                        shifted[insert_at] = 'claude:' + h
-                        bindings.clear()
-                        bindings.update(shifted)
-                seen_hashes.add(h)
+            claude_rows = current_claude_accounts(HOME, STATE)
+            if claude_rows:
+                try:
+                    claude_rows = service_slots(claude_rows, STATE / 'claude-slots.json')
+                except (OSError, ValueError, TypeError):
+                    pass
+                for row in claude_rows:
+                    h = row.pop('_hash')
+                    idx = len(rows)
+                    rows.append(row)
+                    bindings[idx] = 'claude:' + h
+        except Exception:
+            pass
+        try:
+            gemini_row = current_gemini_oauth(HOME)
+            if gemini_row is not None:
+                gemini_rows = [gemini_row]
+                try:
+                    gemini_rows = service_slots(gemini_rows, STATE / 'gemini-slots.json')
+                except (OSError, ValueError, TypeError):
+                    pass
+                for row in gemini_rows:
+                    h = row.pop('_hash')
+                    idx = len(rows)
+                    rows.append(row)
+                    bindings[idx] = 'gemini:' + h
         except Exception:
             pass
     now = dt.datetime.now()
@@ -1329,13 +1556,13 @@ def local(*, read_cli=False):
     if read_cli:
         codex = with_current_quota(codex, current_codex())
     anonymous = [r for r in codex if r.get('accountUnverified')]
-    codex_base = max(7, len(rows))
+    codex_base = len(rows)
     try:
-        codex = codex_slots([r for r in codex if '_hash' in r], STATE/'codex-slots.json', bindings, base=codex_base)
+        codex = codex_slots([r for r in codex if '_hash' in r], STATE / 'codex-slots.json', bindings, base=codex_base)
     except Exception:
         codex = []
     try:
-        bind_rows(rows, codex, bindings, STATE/'display-codes.json', codex_base=codex_base)
+        bind_rows(rows, codex, bindings, STATE / 'display-codes.json', codex_base=codex_base)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         pass
     return dict(local=cost, codex=codex + anonymous, rows=rows, sessions=sessions)
@@ -1343,9 +1570,7 @@ def local(*, read_cli=False):
 
 if __name__ == '__main__':
     try:
-        if sys.argv[1] == 'display':
-            send_masks()
-        elif sys.argv[1] == 'audit':
+        if sys.argv[1] == 'audit':
             counts = Counter()
             scan(HOME, dt.datetime.now(), counts)
             print(json.dumps(counts, allow_nan=False))

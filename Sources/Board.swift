@@ -64,12 +64,6 @@ enum ServiceBrand: String, CaseIterable, Equatable {
         return .codex
     }
 
-    static func forRowIndex(_ index: Int) -> ServiceBrand {
-        if index < 6 { return .claude }
-        if index == 6 { return .gemini }
-        return .codex
-    }
-
     func hex(dark: Bool) -> UInt32 {
         switch self {
         case .claude: dark ? 0xE08667 : 0xD97757
@@ -280,17 +274,20 @@ enum SummaryWindow: Equatable {
 enum SessionProvider: String, Codable, CaseIterable, Equatable {
     case claude
     case codex
+    case gemini
 
     var label: String {
         switch self {
         case .claude: "Claude"
         case .codex: "Codex"
+        case .gemini: "Gemini"
         }
     }
     var brand: ServiceBrand {
         switch self {
         case .claude: .claude
         case .codex: .codex
+        case .gemini: .gemini
         }
     }
 }
@@ -318,12 +315,20 @@ enum BoardTab: String, CaseIterable, Equatable {
 }
 
 enum SessionFilter: String, CaseIterable, Equatable {
-    case all, claude, codex
+    case all, claude, codex, gemini
+    static var availableCases: [SessionFilter] {
+        #if BETA
+        [.all, .claude, .codex]
+        #else
+        [.all, .claude, .codex, .gemini]
+        #endif
+    }
     var label: String {
         switch self {
         case .all: "전체"
         case .claude: "Claude"
         case .codex: "Codex"
+        case .gemini: "Gemini"
         }
     }
     func matches(_ record: SessionRecord) -> Bool {
@@ -331,6 +336,7 @@ enum SessionFilter: String, CaseIterable, Equatable {
         case .all: true
         case .claude: record.provider == .claude
         case .codex: record.provider == .codex
+        case .gemini: record.provider == .gemini
         }
     }
 }
@@ -512,9 +518,9 @@ struct Row: Codable {
     var codexPlan: String? = nil
     var claudeTier: String? = nil
     var claudePlan: String? = nil
+    var geminiPlan: String? = nil
     var service: String? = nil
     var sourceLabel: String? = nil
-    var fixedSlot: Int? = nil
     var slot: Int? = nil
     var generation: String? = nil
     var code: String? = nil
@@ -553,21 +559,11 @@ extension Snapshot {
         Snapshot(local: local, codex: codex.filter { $0.cliSnapshot != true }, rows: rows,
                  claude: claude, codexSummary: codexSummary, sessions: sessions)
     }
-    var isDynamic: Bool {
-        rows.contains { $0?.service != nil }
-    }
-    var hasFixedSlots: Bool {
-        rows.contains { $0?.fixedSlot != nil }
-    }
     var accountRows: [Row?] {
         #if BETA
         codex.map { Optional($0) }
         #else
-        if isDynamic {
-            return rows + codex.map { Optional($0) }
-        }
-        return (rows.count == 7 ? rows : Array(repeating: nil, count: 7)) +
-            codex.map { Optional($0) }
+        rows + codex.map { Optional($0) }
         #endif
     }
     func service(at i: Int) -> String {
@@ -578,31 +574,12 @@ extension Snapshot {
         if all.indices.contains(i), let explicit = all[i]?.service {
             return explicit
         }
-        if isDynamic {
-            if i < rows.count {
-                return (hasFixedSlots && i == 6) ? "Gemini" : "Claude"
-            }
-            return "Codex"
-        }
-        return i < 6 ? "Claude" : i == 6 ? "Gemini" : "Codex"
+        return i < rows.count ? "Claude" : "Codex"
         #endif
     }
     var visibleIndices: [Int] {
         let all = accountRows
-        #if BETA
         return all.indices.filter { all[$0] != nil }
-        #else
-        if isDynamic {
-            if hasFixedSlots {
-                return all.indices.filter { i in i < 6 || all[i] != nil }
-            }
-            return all.indices.filter { all[$0] != nil }
-        }
-        if rows.allSatisfy({ $0 == nil }) {
-            return all.indices.filter { all[$0] != nil }
-        }
-        return all.indices.filter { i in i < 6 || all[i] != nil }
-        #endif
     }
     func planTarget(_ i: Int, now: Double, revision: UUID) -> PlanTarget? {
         let all = accountRows
@@ -620,13 +597,10 @@ struct Board: View {
     let now: Double
     var currency = Currency.read()
     var names = Names.read()
-    var displayActive = false
-    var labels: [String: String] = [:]
     var plans = PlanSettings()
     var plansReady = false
     var themeMode: ThemeMode = .system
     var onThemeChange: ((ThemeMode) -> Void)? = nil
-    var switchNames: () -> Void = {}
     var toggle: () -> Void = {}
     @Environment(\.colorScheme) private var colorScheme
     @State private var activeTab: BoardTab = .summary
@@ -636,13 +610,6 @@ struct Board: View {
     private var theme: ShadcnTheme { ShadcnTheme(scheme: colorScheme) }
     private var rows: [Row?] {
         snapshot?.accountRows ?? []
-    }
-    func displayLabel(_ i: Int, _ row: Row) -> String? {
-        guard let generation = row.generation else { return nil }
-        let svc = snapshot?.service(at: i) ?? (i < 6 ? "Claude" : i == 6 ? "Gemini" : "Codex")
-        let slotIndex = row.fixedSlot ?? (svc == "Claude" && i < 6 ? i : nil)
-        if let slotIndex { return labels["\(slotIndex):\(generation)"] }
-        return nil
     }
     func plan(_ i: Int) -> String {
         guard plansReady, let snapshot,
@@ -658,6 +625,9 @@ struct Board: View {
         if let choice = plans.choice(target) { return choice + " (직접)" + multiple }
         if svc == "Codex", let row, row.cliSnapshot == true,
            let plan = row.codexPlan, target.options.contains(plan) { return plan }
+        if svc == "Gemini", let geminiPlan = row?.geminiPlan, target.options.contains(geminiPlan) {
+            return geminiPlan
+        }
         if let tier, !multiple.isEmpty {
             return (tier == "Max5x" ? "Max" : tier) + multiple
         }
@@ -801,7 +771,7 @@ struct Board: View {
             // Toolbar: provider filter chips + sort toggle + currency switch
             HStack(spacing: 8) {
                 HStack(spacing: 3) {
-                    ForEach(SessionFilter.allCases, id: \.self) { option in
+                    ForEach(SessionFilter.availableCases, id: \.self) { option in
                         let active = sessionFilter == option
                         Button {
                             sessionFilter = option
@@ -814,6 +784,10 @@ struct Board: View {
                                 } else if option == .codex {
                                     Circle()
                                         .fill(ServiceBrand.codex.color(dark: theme.isDark))
+                                        .frame(width: 6, height: 6)
+                                } else if option == .gemini {
+                                    Circle()
+                                        .fill(ServiceBrand.gemini.color(dark: theme.isDark))
                                         .frame(width: 6, height: 6)
                                 }
                                 Text(option.label)
@@ -877,6 +851,7 @@ struct Board: View {
                          : (allSessions.isEmpty ? "최근 30일간 기록된 작업 세션이 없습니다" : "\(sessionFilter.label) 세션 기록이 없습니다"))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(theme.foreground)
+                    #if BETA
                     Text(!hasConnection
                          ? "Claude Code 또는 Codex 폴더를 연결하면 최근 30일 세션별 사용량이 표시됩니다."
                          : "최근 30일 기준 최대 50개 세션의 토큰과 추정 환산액을 표시합니다.")
@@ -884,6 +859,15 @@ struct Board: View {
                         .foregroundStyle(theme.mutedForeground)
                         .lineLimit(2)
                         .multilineTextAlignment(.center)
+                    #else
+                    Text(!hasConnection
+                         ? "Claude Code, Codex 또는 Gemini CLI 기록이 감지되면 최근 30일 세션별 사용량이 표시됩니다."
+                         : "최근 30일 기준 최대 50개 세션의 토큰과 추정 환산액을 표시합니다.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.mutedForeground)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                    #endif
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 16)
@@ -985,15 +969,6 @@ struct Board: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(theme.foreground)
                 Spacer()
-                #if !BETA
-                if snapshot?.hasFixedSlots == true || displayActive {
-                    Button(action: switchNames) {
-                        chip(displayActive ? "별칭" : "이메일", symbol: displayActive ? "tag" : "envelope")
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(displayActive ? "별칭 보기" : "가린 이메일 보기")
-                }
-                #endif
                 if let onThemeChange {
                     ThemeSwitcher(mode: themeMode, theme: theme, select: onThemeChange)
                 }
@@ -1225,7 +1200,7 @@ struct Board: View {
                     let entries = snapshot?.visibleIndices ?? []
                     if entries.isEmpty && plans.profiles.isEmpty {
                         HStack {
-                            Text(snapshot == nil ? "계정 한도를 확인하는 중…" : "감지된 계정 한도 없음 · Claude Code 또는 Codex 로그인 시 자동 표시")
+                            Text(snapshot == nil ? "계정 한도를 확인하는 중…" : "감지된 계정 한도 없음 · Claude Code, Codex 또는 Gemini CLI 로그인 시 자동 표시")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(theme.mutedForeground)
                             Spacer()
@@ -1235,17 +1210,12 @@ struct Board: View {
                     } else {
                         ForEach(Array(entries.enumerated()), id: \.element) { pos, i in
                             let row = rows[i]
-                            let svc = snapshot?.service(at: i) ?? (i < 6 ? "Claude" : i == 6 ? "Gemini" : "Codex")
+                            let svc = snapshot?.service(at: i) ?? "Claude"
                             let brand = ServiceBrand.forService(svc)
                             if pos > 0 {
                                 let prevIndex = entries[pos - 1]
-                                let prevSvc = snapshot?.service(at: prevIndex) ?? (prevIndex < 6 ? "Claude" : prevIndex == 6 ? "Gemini" : "Codex")
-                                let prevRow = rows[prevIndex]
-                                let isDynamic = snapshot?.isDynamic ?? false
-                                let groupBreak = prevSvc != svc
-                                    || (row?.fixedSlot == 5 && (prevRow?.fixedSlot ?? -1) < 5)
-                                    || (!isDynamic && [5, 6, 7].contains(i))
-                                if groupBreak {
+                                let prevSvc = snapshot?.service(at: prevIndex) ?? "Claude"
+                                if prevSvc != svc {
                                     Rectangle().fill(theme.border).frame(height: 1)
                                 } else {
                                     Rectangle().fill(theme.border.opacity(0.45)).frame(height: 1).padding(.leading, 12)
@@ -1256,26 +1226,17 @@ struct Board: View {
                                     Circle()
                                         .fill(brand.color(dark: theme.isDark))
                                         .frame(width: 7, height: 7)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        HStack(spacing: 4) {
-                                            Text(row?.accountUnverified == true ? "계정 미확인" : names.title(i, row: row))
-                                                .font(.system(size: 12.5, weight: .semibold))
-                                                .foregroundStyle(theme.foreground)
-                                            Text(row?.sourceLabel ?? (svc == "Codex" ? (row?.cliSnapshot == true ? "Codex CLI" : "Codex") : svc))
-                                                .font(.system(size: 10.5, weight: .medium))
+                                    HStack(spacing: 4) {
+                                        Text(row?.accountUnverified == true ? "계정 미확인" : names.title(i, row: row))
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .foregroundStyle(theme.foreground)
+                                        Text(row?.sourceLabel ?? (svc == "Codex" ? (row?.cliSnapshot == true ? "Codex CLI" : "Codex") : svc))
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(theme.mutedForeground)
+                                        if row?.accountUnverified != true {
+                                            Text(plan(i))
+                                                .font(.system(size: 10.5))
                                                 .foregroundStyle(theme.mutedForeground)
-                                            if row?.accountUnverified != true {
-                                                Text(plan(i))
-                                                    .font(.system(size: 10.5))
-                                                    .foregroundStyle(theme.mutedForeground)
-                                            }
-                                        }
-                                        if displayActive, let row, let text = displayLabel(i, row) {
-                                            Text(verbatim: text)
-                                                .font(.system(size: 10))
-                                                .foregroundStyle(theme.mutedForeground)
-                                                .privacySensitive()
-                                                .accessibilityHidden(true)
                                         }
                                     }
                                 }
@@ -1423,9 +1384,15 @@ struct ActivityGrid: View {
                 Text(focus + "   " + value(focus))
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(resolvedTheme.mutedForeground)
+                #if BETA
                 Text("Claude Code · Codex 기록분")
                     .font(.system(size: 10.5))
                     .foregroundStyle(resolvedTheme.mutedForeground)
+                #else
+                Text("Claude Code · Codex · Gemini 기록분")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(resolvedTheme.mutedForeground)
+                #endif
                 HStack(spacing: 4) {
                     square(nil)
                     Text("미수집   0")

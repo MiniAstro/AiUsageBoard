@@ -16,12 +16,12 @@ identity="${SIGN_IDENTITY:--}"
 if [[ "$app_name" == "AiUsageBoard" ]]; then
   default_bundle_id="me.riyenas.AiUsageBoard"
   default_display_name="AiUsageBoard"
-  default_version="1.0.0"
-  default_build="1"
+  default_version="1.1.0"
+  default_build="2"
 else
   default_bundle_id="local.personal.UsageBoard"
   default_display_name="AI 사용량"
-  default_version="1.1"
+  default_version="1.1.0"
   default_build="2"
 fi
 
@@ -32,7 +32,6 @@ app_build="${APP_BUILD:-$default_build}"
 
 app="$out_dir/$app_name.app"
 base="$app/Contents"
-extra=""
 sign=()
 
 if [[ -e "$base/PlugIns" || -e "$base/embedded.provisionprofile" ]]; then
@@ -67,34 +66,7 @@ if [[ -d "$iconset_src" ]] && command -v iconutil >/dev/null 2>&1; then
   icon_plist="<key>CFBundleIconFile</key><string>AppIcon</string>"
 fi
 
-if [[ -n ${MAC_PROFILE:-} ]]; then
-  if [[ $identity == - ]]; then
-    echo "Ad hoc builds cannot use a protected Keychain profile" >&2
-    exit 1
-  fi
-  group="${TEAM_ID:?set TEAM_ID}.$bundle_id"
-  security cms -D -i "$MAC_PROFILE" | /usr/bin/python3 -I -c '
-import datetime, plistlib, sys
-profile = plistlib.loads(sys.stdin.buffer.read())
-team, bid = sys.argv[1], sys.argv[2]
-entitlements = profile["Entitlements"]
-assert "OSX" in profile["Platform"]
-assert profile["ExpirationDate"] > datetime.datetime.utcnow()
-assert profile["TeamIdentifier"] == [team]
-assert entitlements["com.apple.application-identifier"] == team+"."+bid
-assert entitlements.get("get-task-allow") or entitlements.get("com.apple.security.get-task-allow")
-' "$TEAM_ID" "$bundle_id"
-  cp "$MAC_PROFILE" "$base/embedded.provisionprofile"
-  extra="<key>AddressGroup</key><string>$group</string>"
-  cat > "$out_dir/keys.plist" <<EOF
-<plist version="1.0"><dict>
-<key>com.apple.application-identifier</key><string>$group</string>
-<key>com.apple.developer.team-identifier</key><string>$TEAM_ID</string>
-<key>keychain-access-groups</key><array><string>$group</string></array>
-</dict></plist>
-EOF
-  sign=(--entitlements "$out_dir/keys.plist")
-elif [[ $identity != - ]]; then
+if [[ $identity != - ]]; then
   # Hardened Runtime + secure timestamp for Developer ID notarization
   sign=(--options runtime --timestamp)
   if [[ -n ${ENTITLEMENTS:-} ]]; then
@@ -117,7 +89,6 @@ cat > "$base/Info.plist" <<EOF
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
 $icon_plist
-$extra
 </dict></plist>
 EOF
 chmod 644 "$base/Info.plist"

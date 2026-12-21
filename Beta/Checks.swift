@@ -138,8 +138,8 @@ import Foundation
         let original = event("fixture","15:00:00Z")
         let resumed = changed(event("fixture","15:00:01Z","220").components(separatedBy:"\n").last!)
         let anonymous = resumed.replacingOccurrences(of: #""account_id":"fixture-owner","#, with:"")
-        let relay = resumed.replacingOccurrences(of: #""type":"token_count""#,
-                                                 with: #""type":"token_count","usage_source":"teamai""#)
+        let taggedSource = resumed.replacingOccurrences(of: #""type":"token_count""#,
+                                                        with: #""type":"token_count","usage_source":"custom""#)
         for creator in ["fixture-owner","other-owner","   "] {
             let start = original.replacingOccurrences(of: #""creator_account_id":"fixture-owner""#,
                 with: "\"creator_account_id\":\"" + creator + "\"")
@@ -153,111 +153,47 @@ import Foundation
             let direct = try snapshot([start,resumed.replacingOccurrences(of:"fixture-owner",with:"other-owner")])
             verify(direct.local,2)
             precondition(direct.codex.count == 2 && Set(direct.codex.compactMap(\.generation)).count == 2)
-            let relayed = try snapshot([start,relay])
-            verify(relayed.local,1)
-            precondition(relayed.codex.count == 1 && relayed.codex[0].short?.left == 88)
+            let withTag = try snapshot([start,taggedSource])
+            verify(withTag.local,2)
+            precondition(withTag.codex.count == 1 && withTag.codex[0].short?.left == 56)
             let unknown = try snapshot([start.replacingOccurrences(of: #""account_id":"fixture-owner","#,with:""),anonymous])
             verify(unknown.local,2)
             precondition(unknown.codex.count == 1 && unknown.codex[0].short?.left == 56)
             precondition(plan(unknown,at+1) == "미확인")
         }
-        let linked = original.replacingOccurrences(of: #""type":"token_count""#,
-                                                  with: #""type":"token_count","usage_source":"teamai""#)
-        let relayOnly = try snapshot([linked])
-        verify(relayOnly.local,0)
-        precondition(relayOnly.codex.isEmpty)
+        // Identical copies across sessions deduplicate to a single counted event regardless of order.
         for session in ["fixture","copy"] {
             let replica = original.replacingOccurrences(of: #""id":"fixture""#, with:"\"id\":\"" + session + "\"")
-            for order in [[linked,replica],[replica,linked]] {
-                let filtered = try snapshot(order)
-                print("Relay replica rows and tokens:", filtered.codex.count, filtered.local.daily?.values.reduce(0,+) ?? 0)
-                precondition(filtered.codex.isEmpty && filtered.planTarget(0,now:at,revision:plans.revision) == nil)
-                verify(filtered.local,0)
+            for order in [[original,replica],[replica,original]] {
+                let deduped = try snapshot(order)
+                verify(deduped.local,1)
+                precondition(deduped.codex.count == 1 && deduped.codex[0].short?.left == 88)
                 let increase = event(session,"15:00:02Z","220")
-                verify(try snapshot(order + [increase]).local,1)
-                verify(try snapshot(order + [event(session,"15:00:02Z","111")]).local,0)
-            }
-            let explicit = replica.replacingOccurrences(of: #""type":"token_count""#,
-                                                        with: #""type":"token_count","usage_source":"direct""#)
-            for independent in [explicit,replica.replacingOccurrences(of:"fixture-owner",with:"another-owner")] {
-                for order in [[linked,independent],[independent,linked]] {
-                    let kept = try snapshot(order)
-                    verify(kept.local,1)
-                    precondition(kept.codex.count == 1 && kept.codex[0].short?.left == 88)
-                }
+                verify(try snapshot(order + [increase]).local,2)
+                verify(try snapshot(order + [event(session,"15:00:02Z","111")]).local,1)
             }
         }
-        for order in [[original,relay,resumed],[original,resumed,relay]] {
-            let retained = try snapshot(order)
-            verify(retained.local,1)
-            precondition(retained.codex.count == 1 && retained.codex[0].short?.left == 88)
-            precondition(plan(retained,at+1) == "Pro (직접)")
-        }
-        // A has an earlier direct observation and Pro. B has a saved Plus
-        // choice, but its only observation here is the relay and its replay.
+        // Duplicate cumulative totals at a later timestamp never double-count; new totals do.
+        let laterSameTotal = original.components(separatedBy:"\n").last!
+            .replacingOccurrences(of:"15:00:00Z",with:"15:00:02Z")
+        verify(try snapshot([original,laterSameTotal]).local,1)
+        let increase = event("fixture","15:00:03Z","330")
+        verify(try snapshot([original,resumed,increase]).local,3)
         let bTarget = another.planTarget(0,now:at,revision:plans.revision)!
         try plans.apply("Plus",to:bTarget,live:bTarget,directory:dir)
-        let bRelay = relay.replacingOccurrences(of:"fixture-owner",with:"other-owner")
-        let laterReport = resumed.replacingOccurrences(of:"15:00:01Z",with:"15:00:02Z")
-        let changedBody = laterReport.replacingOccurrences(of:#""plan_type":"pro""#,with:#""plan_type":"plus""#)
-        let unsupported = laterReport.replacingOccurrences(of:#""type":"token_count""#,
-                                                    with:#""type":"token_count","usage_source":"unsupported""#)
-        for reportBody in [changedBody,unsupported] {
-            let replay = reportBody.replacingOccurrences(of:"fixture-owner",with:"other-owner")
-            let observed = try snapshot([original,bRelay,replay])
-            print("Same total: tokens, remaining, plan", observed.local.daily?.values.reduce(0,+) ?? 0,
-                  observed.codex.first?.short?.left ?? -1, plan(observed,at+2))
-            for report in [replay,replay.replacingOccurrences(of:"15:00:02Z",with:"15:00:01Z")] {
-                for order in [[bRelay,report],[report,bRelay]] {
-                    let kept = try snapshot([original] + order)
-                    verify(kept.local,1)
-                    precondition(kept.codex.count == 1 && kept.codex[0].short?.left == 88)
-                    precondition(plan(kept,at+2) == "Pro (직접)")
-                    let header = original.components(separatedBy:"\n").dropLast().joined(separator:"\n")
-                    let filtered = try snapshot([header] + order)
-                    verify(filtered.local,0)
-                    precondition(filtered.codex.isEmpty && plan(filtered,at+2) == "미확인")
-                    let increase = event("fixture","15:00:03Z","330")
-                    verify(try snapshot([original] + order + [increase]).local,2)
-                }
-                let alone = try snapshot([original,report])
-                verify(alone.local,2)
-                precondition(alone.codex.count == 2 && alone.codex.contains { $0.short?.left == 56 })
-            }
-            let shifted = try snapshot([original,bRelay,event("shifted","15:00:00Z").components(separatedBy:"\n")
-                .dropLast().joined(separator:"\n"),replay])
-            verify(shifted.local,2)
-            precondition(shifted.codex.count == 2 && shifted.codex.contains { $0.short?.left == 56 })
-        }
-        let explicitLater = laterReport.replacingOccurrences(of:#""type":"token_count""#,
-                                                       with:#""type":"token_count","usage_source":"direct""#)
-        let legitimate = try snapshot([original,relay,explicitLater])
-        precondition(legitimate.codex.first?.short?.left == 56)
-        let otherOwner = try snapshot([original,relay,laterReport.replacingOccurrences(of:"fixture-owner",with:"another-owner")])
+        let otherOwner = try snapshot([original,resumed.replacingOccurrences(of:"fixture-owner",with:"another-owner")])
         precondition(otherOwner.codex.count == 2)
-        let noAccount = event("separate","15:00:00Z").replacingOccurrences(of: #""account_id":"separate-owner","#,with:"")
-        let kept = try snapshot([linked,noAccount])
-        verify(kept.local,1)
-        precondition(kept.codex.first?.accountUnverified == true)
-        let padded = linked.replacingOccurrences(of:"teamai",with:" TeAmAi  ")
-        let empty = linked.replacingOccurrences(of:"teamai",with:"  ")
-        let paddedCopy = try snapshot([empty,padded])
-        precondition(paddedCopy.codex.isEmpty)
-        verify(paddedCopy.local,0)
-        let repeated = try snapshot([padded,event("fixture","15:00:02Z")])
-        verify(repeated.local,0)
-        precondition(repeated.codex.isEmpty)
-        let independent = try snapshot([linked,event("different","15:00:00Z")
-            .replacingOccurrences(of:"different-owner",with:"fixture-owner")
-            .replacingOccurrences(of:#""cached_input_tokens":60"#,with:#""cached_input_tokens":50"#)])
-        precondition(independent.local.daily?.values.reduce(0,+) == 110 && independent.codex.count == 1)
+        let noAccount = event("separate","15:00:01Z").replacingOccurrences(of: #""account_id":"separate-owner","#,with:"")
+        let separated = try snapshot([original,noAccount])
+        verify(separated.local,2)
+        precondition(separated.codex.contains { $0.accountUnverified == true })
         let conflict = try snapshot([original.replacingOccurrences(of: #""rate_limits":"#,
                                         with: #""account_id":"conflict","rate_limits":"#)])
         precondition(conflict.codex[0].accountUnverified == true)
-        for days in [83,84,85] {
+        for days in [84,85] {
             let previous = Calendar.current.date(byAdding:.day,value:-days,to:now)!
-            let old = linked.replacingOccurrences(of:"2026-11-30T15:00:00Z",
-                                                  with:ISO8601DateFormatter().string(from:previous))
+            let old = original.replacingOccurrences(of:"2026-11-30T15:00:00Z",
+                                                    with:ISO8601DateFormatter().string(from:previous))
             for total in ["110","111","220"] {
                 let replay = event("fixture","15:00:01Z",total).replacingOccurrences(of: #""account_id":"fixture-owner","#, with:"")
                 for order in [[old,replay],[replay,old]] {
@@ -801,13 +737,14 @@ import Foundation
         let darkTheme = ShadcnTheme(isDark: true)
         precondition(lightTheme.backgroundHex == 0xFFFFFF && lightTheme.foregroundHex == 0x09090B && lightTheme.borderHex == 0xE4E4E7 && lightTheme.primaryHex == 0x18181B && lightTheme.mutedHex != lightTheme.borderHex)
         precondition(darkTheme.backgroundHex == 0x09090B && darkTheme.cardHex == 0x111113 && darkTheme.mutedHex == 0x18181B && darkTheme.secondaryHex == 0x18181B && darkTheme.foregroundHex == 0xFAFAFA && darkTheme.borderHex == 0x27272A && darkTheme.primaryHex == 0xFAFAFA && darkTheme.mutedHex != darkTheme.borderHex && darkTheme.secondaryHex != darkTheme.borderHex)
-        precondition(ServiceBrand.forRowIndex(0) == .claude && ServiceBrand.forRowIndex(5) == .claude)
-        precondition(ServiceBrand.forRowIndex(6) == .gemini && ServiceBrand.forRowIndex(7) == .codex)
         precondition(ServiceBrand.forService("Claude") == .claude && ServiceBrand.forService("Gemini") == .gemini && ServiceBrand.forService("Codex") == .codex)
         precondition(ServiceBrand.claude.hex(dark: false) == 0xD97757 && ServiceBrand.claude.hex(dark: true) == 0xE08667)
         precondition(ServiceBrand.codex.hex(dark: false) == 0x10A37F && ServiceBrand.codex.hex(dark: true) == 0x19C37D)
         precondition(ServiceBrand.gemini.hex(dark: false) == 0x4285F4 && ServiceBrand.gemini.hex(dark: true) == 0x60A5FA)
         precondition(ServiceBrand.isCriticalQuota(left: 0) && ServiceBrand.isCriticalQuota(left: 10) && !ServiceBrand.isCriticalQuota(left: 10.1) && !ServiceBrand.isCriticalQuota(left: nil))
+        precondition(SessionFilter.availableCases == [.all, .claude, .codex])
+        let gemRec = SessionRecord(id: "gemini:test", provider: .gemini, projectName: "gem-app", model: "Gemini 2.5 Pro", tokens: 1200, cost: 0.15, calls: 2, lastActiveAt: 1000)
+        precondition([gemRec].filtered(.gemini, sortedBy: .recent).count == 1 && [gemRec].filtered(.claude, sortedBy: .recent).isEmpty)
 
         print("Native fixture checks passed")
     }

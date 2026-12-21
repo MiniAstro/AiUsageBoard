@@ -4,8 +4,8 @@ cd "$(dirname "$0")/.."
 
 app_name="${APP_NAME:-AiUsageBoard}"
 bundle_id="${BUNDLE_ID:-me.riyenas.AiUsageBoard}"
-app_version="${APP_VERSION:-1.0.0}"
-app_build="${APP_BUILD:-1}"
+app_version="${APP_VERSION:-1.1.0}"
+app_build="${APP_BUILD:-2}"
 universal="${UNIVERSAL:-1}"
 identity="${SIGN_IDENTITY:--}"
 out_dir="${OUT_DIR:-.build/release}"
@@ -103,13 +103,13 @@ if [[ "$universal" == "1" ]]; then
   [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]]
 fi
 
-# Privacy check: no builder home path or personal mail addresses in binary or bundled script
-privacy_pattern='[A-Za-z0-9._%+-]+@(gmail|naver|icloud|me|hotmail|outlook)\.com'
-if strings "$mounted_bin" | grep -E -e "$privacy_pattern" || strings "$mounted_bin" | grep -F -e "$HOME/"; then
+# Privacy check: no builder home path or personal mail addresses
+privacy_pat='[A-Za-z0-9._%+-]+@(gmail|naver|icloud|me|hotmail|outlook)\.com'
+if strings "$mounted_bin" | grep -iE "$privacy_pat" || strings "$mounted_bin" | grep -F -e "$HOME/"; then
   echo "Forbidden personal path/string found in binary" >&2
   exit 1
 fi
-if grep -E -e "$privacy_pattern" "$mounted_py" || grep -F -e "$HOME/" "$mounted_py"; then
+if grep -iE "$privacy_pat" "$mounted_py" || grep -F -e "$HOME/" "$mounted_py"; then
   echo "Forbidden personal path/string found in bundled usage.py" >&2
   exit 1
 fi
@@ -129,7 +129,7 @@ echo "DMG verified: $dmg_path"
 shasum -a 256 "$dmg_path"
 if [[ "$identity" != "-" ]]; then
   cat <<EOF
-Next (Release Engineer notarization):
+Next (notarization):
   xcrun notarytool submit "$dmg_path" --keychain-profile "<NOTARY_PROFILE>" --wait
   xcrun stapler staple "$dmg_path"
   spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg_path"

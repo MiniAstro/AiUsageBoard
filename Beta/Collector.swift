@@ -121,40 +121,13 @@ private struct Instant: Hashable, Comparable {
     }
 }
 private struct CopyKey: Hashable { let time: Instant; let count: Int }
-// Evidence is scan-local. Compare the precise instant and complete token_count
-// payload (except its source); never infer relay status from time and total alone.
-private struct RelayKey: Hashable {
-    let time: Instant
-    let body: SHA256.Digest
-    init?(_ payload: Object, time: Instant) {
-        let last = (payload["info"] as? Object)?["last_token_usage"] as? Object
-        let limits = payload["rate_limits"] as? Object
-        guard (last?["input_tokens"] != nil && last?["output_tokens"] != nil)
-                || limits?["primary"] is Object || limits?["secondary"] is Object else { return nil }
-        var fields = payload
-        fields.removeValue(forKey:"usage_source")
-        guard let bytes = try? JSONSerialization.data(withJSONObject:fields, options:.sortedKeys) else { return nil }
-        self.time = time
-        self.body = SHA256.hash(data:bytes)
-    }
-}
-private struct RouteEvidence {
-    let exact: RelayKey?
-    let total: Total?
-    let account: String
-    let time: Instant
-}
 private struct Reading {
     let time: Instant
     let account: String
     let row: Row
-    let proof: RouteEvidence?
 }
 private struct Observation {
     let total: Total
-    let relay: Bool
-    let proof: RouteEvidence?
-    let identified: Bool
     let time: Instant
     let metric: Metric?
     let input: Int?
@@ -322,17 +295,6 @@ final class NativeScan {
     private var observations = [Observation]()
     private var baseline = [String:Int]()
     private var readings = [Reading]()
-    private var relays = Set<RelayKey>()
-    private var replayTimes = [Total:[String:Instant]]()
-    private func copied(_ evidence: RouteEvidence?) -> Bool {
-        guard let evidence else { return false }
-        if let exact = evidence.exact, relays.contains(exact) { return true }
-        // A changed body alone cannot make a known relay total a new call.
-        guard let key = evidence.total, let times = replayTimes[key] else { return false }
-        return times.contains { owner, first in
-            first <= evidence.time && (owner.isEmpty || evidence.account.isEmpty || owner == evidence.account)
-        }
-    }
     private var parent = [Total:Total]()
     private var copies = [CopyKey:Total]()
     private var claudeConnected = false
@@ -401,10 +363,6 @@ final class NativeScan {
             return
         }
         guard p["type"] as? String == "token_count" else { return }
-        let source = (p["usage_source"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
-        let relay = source == "teamai"
-        let exact = t >= start && (relay || source == nil || source == "") ? RelayKey(p,time:instant) : nil
-        if relay, let exact { relays.insert(exact) }
         guard let session else { return }
         let limits = p["rate_limits"] as? Object
         let account: String
@@ -414,12 +372,10 @@ final class NativeScan {
            let id = identity(raw) {
             account = id
         } else { account = "" }
-        let identified = source == "direct" || !account.isEmpty
         let info = p["info"] as? Object ?? [:]
         let totals = info["total_token_usage"] as? Object
         let total = sessionTotal(totals?["total_tokens"]).map { Total(session:session,count:$0) }
-        let proof = source == "direct" ? nil : RouteEvidence(exact:exact,total:total,account:account,time:instant)
-        if !relay, t >= min(month, now.addingTimeInterval(-7*86400)),
+        if t >= min(month, now.addingTimeInterval(-7*86400)),
            let limits, limits["limit_id"] as? String == "codex" {
             var short: Limit?, week: Limit?
             for window in ["primary","secondary"] {
@@ -430,18 +386,13 @@ final class NativeScan {
                 if integer(w["window_minutes"]) == 10080 { week = limit }
             }
             let row = Row(at: t.timeIntervalSince1970, short: short, week: week)
-            readings.append(Reading(time:instant,account:account,row:row,proof:proof))
+            readings.append(Reading(time:instant,account:account,row:row))
         }
         guard let key = total else { return }
-        if relay {
-            let first = replayTimes[key]?[account] ?? instant
-            replayTimes[key, default: [:]][account] = min(first, instant)
-        }
         if t < start { baseline[session] = max(key.count, baseline[session] ?? 0); return }
         let u = info["last_token_usage"] as? Object ?? [:]
         let metric = info["last_usage_includes_reasoning"] as? Bool == false ? nil : Metric(t, model, u, claude: false)
-        observations.append(Observation(total:key, relay:relay, proof:proof, identified:identified,
-                                        time:instant, metric:metric, input:integer(u["input_tokens"])))
+        observations.append(Observation(total:key, time:instant, metric:metric, input:integer(u["input_tokens"])))
     }
 
     func readLog(_ url: URL, claude: Bool, projectDir: String? = nil, fallbackSession: String? = nil) throws {
@@ -510,7 +461,6 @@ final class NativeScan {
     private func latestQuotas() -> [String:Row] {
         var accounts = [String:Row](), times = [String:Instant]()
         for reading in readings {
-            if copied(reading.proof) { continue }
             let key = reading.account
             if let time = times[key], time > reading.time { continue }
             let row = reading.row
@@ -568,24 +518,15 @@ final class NativeScan {
 
     private func aggregate() -> Aggregate {
         var high = baseline, deltas = [Total:Int](), groups = [Total:[Observation]]()
-        func priority(_ event: Observation) -> Int {
-            if event.relay || copied(event.proof) { return 1 }
-            return event.identified ? 0 : 2
-        }
         let ordered = observations.sorted {
             if $0.time != $1.time { return $0.time < $1.time }
-            if $0.total.count != $1.total.count { return $0.total.count < $1.total.count }
-            return priority($0) < priority($1)
+            return $0.total.count < $1.total.count
         }
         parent.removeAll()
         copies.removeAll()
         var accepted = [Observation]()
         for event in ordered {
             let k = event.total
-            if priority(event) == 1 {
-                high[k.session] = max(high[k.session] ?? 0, k.count)
-                continue
-            }
             let fingerprint = CopyKey(time:event.time,count:k.count)
             let a = root(k), b = root(copies[fingerprint] ?? k)
             if a != b { parent[a] = b }

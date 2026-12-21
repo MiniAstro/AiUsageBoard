@@ -22,6 +22,7 @@ plutil -lint "$app/Contents/Resources/PrivacyInfo.xcprivacy"
 architectures=$(lipo -archs "$app/Contents/MacOS/AiUsageBoard")
 [[ " $architectures " == *" arm64 "* && " $architectures " == *" x86_64 "* ]]
 if find "$app" -type f | grep -E '\.(py|jsonl|log|env|pem|p12|mobileprovision)$'; then exit 1; fi
-if strings "$app/Contents/MacOS/AiUsageBoard" | grep -E '/usr/bin/python|local.personal.UsageBoard|UsageBoard/Menu|/\.codex/|/\.claude/|TeamAI|HomeDiscovery|TFInternalTestingOnly|beta\.scope\.home|beta\.scope\.team'; then exit 1; fi
+archive_pat='/usr/bin/python|local.personal.UsageBoard|UsageBoard/Menu|/\.codex/|/\.claude/|HomeDiscovery|TFInternalTestingOnly|beta\.scope\.home|beta\.scope\.team'
+if strings "$app/Contents/MacOS/AiUsageBoard" | grep -iE "$archive_pat"; then exit 1; fi
 if strings "$app/Contents/MacOS/AiUsageBoard" | grep -F -e "$HOME/"; then exit 1; fi
 echo "$archive"

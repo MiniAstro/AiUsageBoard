@@ -2,7 +2,7 @@
 set -eu
 /usr/bin/python3 -m unittest
 mkdir -p .build
-xcrun swiftc -parse-as-library Sources/Board.swift Sources/Currency.swift Sources/Names.swift Sources/Checks.swift -o .build/check
+xcrun swiftc -parse-as-library Sources/Board.swift Sources/Forecast.swift Sources/Currency.swift Sources/Names.swift Sources/Checks.swift -o .build/check
 .build/check
 session=$(mktemp -d .build/relaunch.XXXXXX)
 .build/check save "$session"

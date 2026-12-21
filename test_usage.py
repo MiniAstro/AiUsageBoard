@@ -1476,6 +1476,308 @@ time.sleep(30)
                     break
             self.assertFalse(alive, f'Child process {child_pid} survived timeout killpg')
 
+    def test_quota_history_record_debounce_prune_and_extract(self):
+        import stat
+        hist_dir = self.root / 'AiUsageBoard'
+        hist_file = hist_dir / 'quota-history.json'
+        key = 'claude:' + u.digest('acct-a:org-a')
+        base = 1_766_350_000.0
+        s_res = base + 14_400.0  # 4h remaining in 5h window
+        w_res = base + 400_000.0
+
+        def run_once(at, s_left, w_left, cur_s_res=s_res, cur_w_res=w_res, now_ts=None):
+            row = dict(
+                at=at,
+                service='Claude',
+                short=dict(left=s_left, reset=cur_s_res),
+                week=dict(left=w_left, reset=cur_w_res),
+            )
+            u.update_quota_history(
+                [row], [], {0: key}, codex_base=1,
+                now_ts=at if now_ts is None else now_ts,
+                history_file=hist_file,
+            )
+            return row
+
+        # 1. Initial record creates 0o700 dir and 0o600 file
+        r1 = run_once(base, 80.0, 90.0)
+        self.assertTrue(hist_file.exists())
+        self.assertEqual(stat.S_IMODE(hist_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(hist_file.stat().st_mode), 0o600)
+        self.assertEqual(r1['shortHistory'], [dict(at=base, rem=80.0)])
+        self.assertEqual(r1['weekHistory'], [dict(at=base, rem=90.0)])
+
+        # 2. Within 60s with identical rem/reset -> debounced (not duplicated)
+        r2 = run_once(base + 30.0, 80.0, 90.0)
+        self.assertEqual(len(r2['shortHistory']), 1)
+
+        # 3. Within 60s with rem change -> recorded immediately
+        r3 = run_once(base + 45.0, 76.0, 90.0)
+        self.assertEqual(len(r3['shortHistory']), 2)
+        self.assertEqual(r3['shortHistory'][-1]['rem'], 76.0)
+
+        # 4. Within 60s with reset change -> recorded immediately & filters out old window
+        new_s_res = base + 55.0 + 17_900.0
+        r4 = run_once(base + 55.0, 98.0, 90.0, cur_s_res=new_s_res)
+        self.assertEqual(r4['shortHistory'], [dict(at=base + 55.0, rem=98.0)])
+        self.assertEqual(len(r4['weekHistory']), 3)
+
+        # 5. >= 60s with unchanged values -> recorded
+        r5 = run_once(base + 125.0, 98.0, 90.0, cur_s_res=new_s_res)
+        self.assertEqual(len(r5['shortHistory']), 2)
+
+        # 6. 8-day (192h) pruning + 300-point storage cap + 48-point output cap
+        old_ts = base - (8 * 86400 + 120)
+        many_pts = [dict(at=old_ts, s_rem=50.0, s_res=s_res, w_rem=50.0, w_res=w_res)]
+        # Add 320 valid recent points in the same weekly window
+        start_recent = base - 320 * 120.0
+        for idx in range(320):
+            t = start_recent + idx * 120.0
+            many_pts.append(dict(
+                at=t,
+                s_rem=max(0.0, 100.0 - idx * 0.2),
+                s_res=s_res,
+                w_rem=max(0.0, 95.0 - idx * 0.1),
+                w_res=w_res,
+            ))
+        u.save_quota_history(hist_file, {key: many_pts})
+        r6 = run_once(base + 200.0, 30.0, 60.0, cur_s_res=s_res, cur_w_res=w_res)
+        stored, writable = u.load_quota_history(hist_file)
+        self.assertTrue(writable)
+        self.assertLessEqual(len(stored[key]), u.HISTORY_MAX_POINTS)
+        self.assertTrue(all(p['at'] >= (base + 200.0) - u.HISTORY_RETENTION_SECONDS for p in stored[key]))
+        self.assertLessEqual(len(r6['shortHistory']), u.HISTORY_OUTPUT_MAX_POINTS)
+        self.assertLessEqual(len(r6['weekHistory']), u.HISTORY_OUTPUT_MAX_POINTS)
+        self.assertEqual(r6['weekHistory'][-1], dict(at=base + 200.0, rem=60.0))
+        self.assertEqual(r6['weekHistory'][0]['at'], stored[key][0]['at'])
+
+    def test_quota_history_security_symlinks_corrupt_and_privacy(self):
+        # 1. Symlinked history file is rejected on both read & write
+        real_target = self.root / 'sensitive.json'
+        real_target.write_text('{"sentinel":true}')
+        sym_file = self.root / 'sym-history.json'
+        sym_file.symlink_to(real_target)
+        loaded, writable = u.load_quota_history(sym_file)
+        self.assertEqual(loaded, {})
+        self.assertFalse(writable)
+        self.assertFalse(u.save_quota_history(sym_file, {'claude:' + u.digest('x'): [dict(at=1000.0, s_rem=50.0)]}))
+        self.assertEqual(real_target.read_text(), '{"sentinel":true}')
+
+        # 2. Symlinked parent directory is rejected on both read & write
+        real_dir = self.root / 'real-dir'
+        real_dir.mkdir()
+        sym_dir = self.root / 'sym-dir'
+        sym_dir.symlink_to(real_dir)
+        sym_dir_file = sym_dir / 'quota-history.json'
+        loaded_dir, writable_dir = u.load_quota_history(sym_dir_file)
+        self.assertEqual(loaded_dir, {})
+        self.assertFalse(writable_dir)
+        self.assertFalse(u.save_quota_history(sym_dir_file, {'claude:' + u.digest('x'): [dict(at=1000.0, s_rem=50.0)]}))
+        self.assertFalse((real_dir / 'quota-history.json').exists())
+
+        # 3. Corrupt JSON recovers safely to empty history
+        corrupt_file = self.root / 'corrupt-history.json'
+        corrupt_file.write_text('{not valid json!!!')
+        loaded_corrupt, writable_corrupt = u.load_quota_history(corrupt_file)
+        self.assertEqual(loaded_corrupt, {})
+        self.assertTrue(writable_corrupt)
+
+        # 4. Oversized file (> 2 MiB) recovers safely
+        big_file = self.root / 'big-history.json'
+        big_file.write_bytes(b' ' * (u.MAX_HISTORY_BYTES + 16))
+        loaded_big, writable_big = u.load_quota_history(big_file)
+        self.assertEqual(loaded_big, {})
+        self.assertTrue(writable_big)
+
+        # 5. Non-anonymous keys (emails/paths/tokens) are rejected on save/load
+        priv_file = self.root / 'priv-history.json'
+        good_key = 'codex:' + u.digest('fake-account-1')
+        self.assertTrue(u.save_quota_history(priv_file, {
+            'user@example.invalid': [dict(at=1000.0, s_rem=50.0)],
+            'claude:/Users/alice': [dict(at=1000.0, s_rem=50.0)],
+            good_key: [dict(at=1000.0, s_rem=75.0, s_res=19000.0)],
+        }))
+        raw_text = priv_file.read_text(encoding='utf-8')
+        self.assertNotIn('@', raw_text)
+        self.assertNotIn('/Users/', raw_text)
+        self.assertIn(good_key, raw_text)
+
+        # 6. End-to-end local() with AIUSAGEBOARD_HISTORY_FILE isolates from HOME & emits shortHistory/weekHistory
+        isolated_hist = self.root / 'isolated' / 'quota-history.json'
+        future_ms = int((dt.datetime.now().timestamp() + 3600) * 1000)
+        claude_dir = self.root / '.claude'
+        claude_dir.mkdir(exist_ok=True)
+        (claude_dir / '.credentials.json').write_text(json.dumps(dict(claudeAiOauth=dict(
+            accessToken='sk-ant-secret-token-xyz',
+            expiresAt=future_ms,
+            subscriptionType='pro',
+            accountUuid='raw-uuid-secret-111',
+            organizationUuid='raw-org-secret-222',
+        ))))
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        s_reset_iso = (now_dt + dt.timedelta(hours=3)).isoformat().replace('+00:00', 'Z')
+        w_reset_iso = (now_dt + dt.timedelta(days=4)).isoformat().replace('+00:00', 'Z')
+        oauth_resp = dict(
+            five_hour=dict(utilization=25.0, resets_at=s_reset_iso),
+            seven_day=dict(utilization=40.0, resets_at=w_reset_iso),
+        )
+        with patch.dict(os.environ, {'AIUSAGEBOARD_HISTORY_FILE': str(isolated_hist), 'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', self.state), \
+                patch.object(u, 'fetch_teamai_usage', return_value=None), \
+                patch.object(u, 'fetch_claude_oauth_usage', return_value=oauth_resp), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            summary = u.local(read_cli=True)
+
+        self.assertTrue(isolated_hist.exists())
+        self.assertFalse((self.root / 'Library/Application Support/AiUsageBoard/quota-history.json').exists())
+        hist_text = isolated_hist.read_text(encoding='utf-8')
+        for secret in ('sk-ant-secret', 'raw-uuid-secret', 'raw-org-secret', '@'):
+            self.assertNotIn(secret, hist_text)
+        self.assertEqual(len(summary['rows']), 1)
+        row = summary['rows'][0]
+        self.assertEqual(len(row.get('shortHistory', [])), 1)
+        self.assertEqual(row['shortHistory'][0]['rem'], 75.0)
+        self.assertEqual(len(row.get('weekHistory', [])), 1)
+        self.assertEqual(row['weekHistory'][0]['rem'], 60.0)
+
+    def test_quota_history_intermediate_symlink_override_lock_and_limits(self):
+        import fcntl
+        import stat
+
+        # [M1] Intermediate symlink rejection for BOTH existing subdir and not-yet-created subdir
+        real_mid = self.root / 'real-mid'
+        (real_mid / 'sub').mkdir(parents=True)
+        sym_mid = self.root / 'sym-mid'
+        sym_mid.symlink_to(real_mid)
+
+        existing_sub_hist = sym_mid / 'sub' / 'quota-history.json'
+        new_sub_hist = sym_mid / 'sub' / 'newdir' / 'quota-history.json'
+        sample_acct = {'claude:' + u.digest('mid-test'): [dict(at=1000.0, s_rem=50.0)]}
+
+        for candidate in (existing_sub_hist, new_sub_hist):
+            loaded, writable = u.load_quota_history(candidate)
+            self.assertEqual(loaded, {})
+            self.assertFalse(writable)
+            self.assertFalse(u.save_quota_history(candidate, sample_acct))
+        self.assertFalse((real_mid / 'sub' / 'quota-history.json').exists())
+        self.assertFalse((real_mid / 'sub' / 'newdir').exists())
+
+        # [L1] AIUSAGEBOARD_HISTORY_FILE rejects relative paths and '..' segments without falling back to HOME
+        default_home_hist = self.root / 'Library/Application Support/AiUsageBoard/quota-history.json'
+        now_ts = 1_766_350_000.0
+        for bad_env in ('relative/history.json', './history.json', str(self.root / 'a' / '..' / 'b.json')):
+            with patch.dict(os.environ, {'AIUSAGEBOARD_HISTORY_FILE': bad_env}), \
+                    patch.object(u, 'HOME', self.root):
+                self.assertIsNone(u.history_file_path())
+                row = dict(at=now_ts, service='Claude', short=dict(left=80.0, reset=now_ts + 10_000.0))
+                u.update_quota_history([row], [], {0: 'claude:' + u.digest('rel-test')}, codex_base=1, now_ts=now_ts)
+                self.assertNotIn('shortHistory', row)
+        self.assertFalse(default_home_hist.exists())
+        self.assertIsNone(u.history_file_path('relative.json'))
+        self.assertIsNone(u.history_file_path(str(self.root / '..' / 'escape.json')))
+
+        # [L2] Sibling lock file symlink rejected & held flock safely skips without raising
+        lock_dir = self.root / 'lock-test'
+        lock_dir.mkdir()
+        locked_hist = lock_dir / 'quota-history.json'
+        lock_file = lock_dir / '.quota-history.lock'
+        sentinel = self.root / 'lock-sentinel.txt'
+        sentinel.write_text('untouched')
+        lock_file.symlink_to(sentinel)
+
+        row_sym_lock = dict(at=now_ts, service='Claude', short=dict(left=70.0, reset=now_ts + 10_000.0))
+        u.update_quota_history(
+            [row_sym_lock], [], {0: 'claude:' + u.digest('lock-sym')},
+            codex_base=1, now_ts=now_ts, history_file=locked_hist,
+        )
+        self.assertFalse(locked_hist.exists())
+        self.assertEqual(sentinel.read_text(), 'untouched')
+        lock_file.unlink()
+
+        # Held flock causes safe skip without exception; after release, normal write succeeds with 0o600 lock
+        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(u, '_history_file_lock', wraps=u._history_file_lock):
+                with u._history_file_lock(locked_hist, timeout=0.05) as acquired:
+                    self.assertFalse(acquired)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+        row_ok_lock = dict(at=now_ts, service='Claude', short=dict(left=70.0, reset=now_ts + 10_000.0))
+        u.update_quota_history(
+            [row_ok_lock], [], {0: 'claude:' + u.digest('lock-ok')},
+            codex_base=1, now_ts=now_ts, history_file=locked_hist,
+        )
+        self.assertTrue(locked_hist.exists())
+        self.assertEqual(stat.S_IMODE(lock_file.stat().st_mode), 0o600)
+
+        # OSError raised inside `with _history_file_lock(...)` propagates as original OSError (not RuntimeError)
+        # and cleanly releases the flock so another descriptor can immediately re-acquire it.
+        with self.assertRaisesRegex(OSError, 'body-io-error'):
+            with u._history_file_lock(locked_hist, timeout=0.5) as acquired:
+                self.assertTrue(acquired)
+                raise OSError('body-io-error')
+        probe_fd = os.open(lock_file, os.O_RDWR)
+        try:
+            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(probe_fd)
+
+        # [L3] Recency-based 100-account cap & graceful size trimming under MAX_HISTORY_BYTES
+        recency_file = self.root / 'recency-history.json'
+        many_accounts = {}
+        for idx in range(110):
+            k = f'claude:acct_{idx:03d}'
+            many_accounts[k] = [dict(at=1_766_000_000.0 + idx * 10.0, s_rem=50.0)]
+        self.assertTrue(u.save_quota_history(recency_file, many_accounts))
+        loaded_rec, _ = u.load_quota_history(recency_file)
+        self.assertEqual(len(loaded_rec), u.HISTORY_MAX_ACCOUNTS)
+        # Most recent 100 accounts (010..109) kept; oldest 10 (000..009) evicted
+        self.assertIn('claude:acct_109', loaded_rec)
+        self.assertIn('claude:acct_010', loaded_rec)
+        self.assertNotIn('claude:acct_000', loaded_rec)
+        self.assertNotIn('claude:acct_009', loaded_rec)
+
+        # Gradual trimming when serialized payload exceeds MAX_HISTORY_BYTES
+        trim_file = self.root / 'trim-history.json'
+        big_accts = {
+            f'claude:trim_{i:02d}': [
+                dict(at=1_766_000_000.0 + j * 60.0, s_rem=80.0, s_res=1_766_100_000.0, w_rem=60.0, w_res=1_766_500_000.0)
+                for j in range(40)
+            ]
+            for i in range(10)
+        }
+        with patch.object(u, 'MAX_HISTORY_BYTES', 4096):
+            self.assertTrue(u.save_quota_history(trim_file, big_accts))
+            self.assertLessEqual(trim_file.stat().st_size, 4096)
+            trimmed_doc = json.loads(trim_file.read_text(encoding='utf-8'))
+            self.assertTrue(trimmed_doc['accounts'])
+            # Newest point of kept accounts is preserved
+            for pts in trimmed_doc['accounts'].values():
+                self.assertEqual(pts[-1]['at'], 1_766_000_000.0 + 39 * 60.0)
+
+        # [L4] Row with older measuredAt excludes future history points from shortHistory
+        l4_file = self.root / 'l4-history.json'
+        l4_key = 'claude:' + u.digest('l4-acct')
+        res_ts = now_ts + 10_000.0
+        u.save_quota_history(l4_file, {
+            l4_key: [
+                dict(at=now_ts - 1200.0, s_rem=80.0, s_res=res_ts),
+                dict(at=now_ts - 600.0, s_rem=70.0, s_res=res_ts),
+                dict(at=now_ts, s_rem=55.0, s_res=res_ts),
+            ]
+        })
+        older_row = dict(at=now_ts - 600.0, service='Claude', short=dict(left=70.0, reset=res_ts))
+        u.update_quota_history(
+            [older_row], [], {0: l4_key}, codex_base=1, now_ts=now_ts, history_file=l4_file,
+        )
+        self.assertTrue(all(pt['at'] <= now_ts - 600.0 for pt in older_row['shortHistory']))
+        self.assertEqual(older_row['shortHistory'][-1], dict(at=now_ts - 600.0, rem=70.0))
+
 
 if __name__ == '__main__':
     unittest.main()

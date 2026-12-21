@@ -16,13 +16,13 @@ identity="${SIGN_IDENTITY:--}"
 if [[ "$app_name" == "AiUsageBoard" ]]; then
   default_bundle_id="me.riyenas.AiUsageBoard"
   default_display_name="AiUsageBoard"
-  default_version="1.2.0"
-  default_build="3"
+  default_version="1.3.0"
+  default_build="4"
 else
   default_bundle_id="local.personal.UsageBoard"
   default_display_name="AI 사용량"
-  default_version="1.2.0"
-  default_build="3"
+  default_version="1.3.0"
+  default_build="4"
 fi
 
 bundle_id="${BUNDLE_ID:-$default_bundle_id}"
@@ -93,7 +93,7 @@ $icon_plist
 EOF
 chmod 644 "$base/Info.plist"
 
-sources=(Sources/Board.swift Sources/Currency.swift Sources/Names.swift Sources/Accounts.swift Sources/App.swift)
+sources=(Sources/Board.swift Sources/Forecast.swift Sources/Currency.swift Sources/Names.swift Sources/Accounts.swift Sources/App.swift)
 if [[ "$universal" == "1" ]]; then
   bin_tmp=$(mktemp -d "${TMPDIR:-/tmp}/aiusageboard-bin.XXXXXX")
   trap 'rm -rf "${icon_tmp:-}" "$bin_tmp"' EXIT

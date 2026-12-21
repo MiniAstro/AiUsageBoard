@@ -1,7 +1,12 @@
 """Local-only counters. Never serialize source records or exception details."""
 import base64
 from collections import Counter
+from contextlib import contextmanager
 import datetime as dt
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import http.client
 import json
@@ -29,6 +34,17 @@ MAX_CLAUDE_CONFIG_BYTES = 4 * 1024 * 1024
 MAX_SESSION_BYTES = 50 * 1024 * 1024
 MAX_META_BYTES = 262144
 MAX_TEAMAI_BYTES = 1048576
+MAX_HISTORY_BYTES = 2 * 1024 * 1024
+
+HISTORY_VERSION = 1
+HISTORY_RETENTION_SECONDS = 8 * 86400
+HISTORY_MAX_POINTS = 300
+HISTORY_MAX_ACCOUNTS = 100
+HISTORY_DEBOUNCE_SECONDS = 60
+HISTORY_OUTPUT_MAX_POINTS = 48
+SHORT_WINDOW_SECONDS = 18000
+WEEK_WINDOW_SECONDS = 604800
+_ANON_HISTORY_KEY_RE = re.compile(r'^(claude|gemini|codex):[A-Za-z0-9_-]{1,128}$')
 
 
 def atomic(path, value):
@@ -1779,7 +1795,520 @@ def bind_rows(rows, codex, bindings, path, codex_base=None):
             row.update(code=entry['code'], generation=entry['generation'])
 
 
-def local(*, read_cli=False):
+def _valid_history_path(raw):
+    """Return Path only for clean absolute paths without '..' segments or NUL bytes."""
+    if raw is None:
+        return None
+    raw_str = os.fspath(raw)
+    if not isinstance(raw_str, str):
+        return None
+    trimmed = raw_str.strip()
+    if not trimmed or '\x00' in trimmed:
+        return None
+    p = Path(trimmed)
+    if not p.is_absolute() or '..' in p.parts:
+        return None
+    return p
+
+
+def history_file_path(history_file=None):
+    """Resolve local hashed quota history cache path with test/env isolation.
+
+    Returns None (disabling history I/O) if an explicit override or AIUSAGEBOARD_HISTORY_FILE
+    is relative or contains '..' segments, so invalid overrides never touch the default home file.
+    """
+    if history_file is not None:
+        return _valid_history_path(history_file)
+    override = os.environ.get('AIUSAGEBOARD_HISTORY_FILE')
+    if override is not None and override.strip():
+        return _valid_history_path(override)
+    return HOME / 'Library/Application Support/AiUsageBoard/quota-history.json'
+
+
+def _is_macos_system_symlink(path):
+    """Allow only root-owned macOS system symlinks /tmp -> private/tmp and /var -> private/var."""
+    try:
+        if path not in (Path('/tmp'), Path('/var')):
+            return False
+        st = os.lstat(path)
+        if not (stat.S_ISLNK(st.st_mode) and st.st_uid == 0):
+            return False
+        if os.readlink(path) != 'private/' + path.name:
+            return False
+        return stat.S_ISDIR(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _inspect_history_parent(parent):
+    """Walk every ancestor from root down to parent via os.lstat().
+
+    Returns (status, missing_dirs) where status is 'ok', 'missing', or 'unsafe'.
+    Rejects any symlink (except root-owned macOS /tmp and /var), non-directory,
+    relative path, or '..' segment along the full ancestor chain.
+    """
+    if parent is None or not parent.is_absolute() or '..' in parent.parts:
+        return 'unsafe', []
+    chain = list(reversed(parent.parents)) + [parent]
+    missing = []
+    for idx, comp in enumerate(chain):
+        try:
+            st = os.lstat(comp)
+        except FileNotFoundError:
+            missing = chain[idx:]
+            break
+        except OSError:
+            return 'unsafe', []
+        if stat.S_ISLNK(st.st_mode):
+            if not _is_macos_system_symlink(comp):
+                return 'unsafe', []
+        elif not stat.S_ISDIR(st.st_mode):
+            return 'unsafe', []
+    if missing:
+        return 'missing', missing
+    return 'ok', []
+
+
+def _validate_history_parent(parent, create=False):
+    """Validate all existing ancestors of parent (no symlinks except macOS /tmp and /var)."""
+    status, missing = _inspect_history_parent(parent)
+    if status == 'unsafe':
+        return False
+    if status == 'missing':
+        if not create:
+            return False
+        for d in missing:
+            try:
+                os.mkdir(d, 0o700)
+                os.chmod(d, 0o700)
+            except FileExistsError:
+                try:
+                    d_st = os.lstat(d)
+                    if stat.S_ISLNK(d_st.st_mode) or not stat.S_ISDIR(d_st.st_mode):
+                        return False
+                except OSError:
+                    return False
+            except OSError:
+                return False
+        return True
+    if create and parent.name == 'AiUsageBoard':
+        try:
+            st = os.lstat(parent)
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
+                os.chmod(parent, 0o700)
+        except OSError:
+            pass
+    return True
+
+
+def _valid_history_key(key):
+    return isinstance(key, str) and bool(_ANON_HISTORY_KEY_RE.fullmatch(key))
+
+
+def _sanitize_history_point(raw):
+    if not isinstance(raw, dict):
+        return None
+    at = raw.get('at')
+    if not number(at, 4102444800) or at <= 0:
+        return None
+    s_rem = raw.get('s_rem')
+    s_res = raw.get('s_res')
+    w_rem = raw.get('w_rem')
+    w_res = raw.get('w_res')
+    s_rem_val = round(float(s_rem), 4) if number(s_rem, 100) else None
+    s_res_val = float(s_res) if number(s_res, 4102444800) and s_res > 0 else None
+    w_rem_val = round(float(w_rem), 4) if number(w_rem, 100) else None
+    w_res_val = float(w_res) if number(w_res, 4102444800) and w_res > 0 else None
+    if s_rem_val is None and w_rem_val is None:
+        return None
+    return dict(at=float(at), s_rem=s_rem_val, s_res=s_res_val, w_rem=w_rem_val, w_res=w_res_val)
+
+
+def _trim_accounts_by_recency(accounts, max_accounts=HISTORY_MAX_ACCOUNTS):
+    """Keep up to max_accounts with the most recent snapshot timestamps."""
+    if len(accounts) <= max_accounts:
+        return accounts
+    ranked = sorted(
+        accounts.items(),
+        key=lambda item: (-(item[1][-1]['at'] if item[1] else -1.0), item[0]),
+    )
+    return dict(ranked[:max_accounts])
+
+
+def _serialize_history_bounded(safe_accounts, max_bytes=MAX_HISTORY_BYTES):
+    """Serialize history within max_bytes, trimming oldest points/accounts gracefully if needed."""
+    def encode(accts):
+        return json.dumps(
+            dict(version=HISTORY_VERSION, accounts=accts),
+            allow_nan=False,
+            separators=(',', ':'),
+        ).encode('utf-8')
+
+    current = {k: list(v) for k, v in safe_accounts.items() if v}
+    payload = encode(current)
+    while len(payload) > max_bytes:
+        max_len = max((len(pts) for pts in current.values()), default=0)
+        if max_len > 1:
+            next_limit = max(1, max_len // 2)
+            current = {k: pts[-next_limit:] for k, pts in current.items()}
+            payload = encode(current)
+        elif len(current) > 1:
+            keep = max(1, len(current) // 2)
+            current = _trim_accounts_by_recency(current, keep)
+            payload = encode(current)
+        else:
+            return None
+    return payload
+
+
+@contextmanager
+def _history_file_lock(path, timeout=1.5):
+    """Acquire a non-blocking exclusive flock on a sibling lock file with O_NOFOLLOW/0o600."""
+    fd = None
+    acquired = False
+    if path is not None and _validate_history_parent(path.parent, create=True):
+        lock_path = path.parent / ('.' + path.stem + '.lock')
+        try:
+            try:
+                st = os.lstat(lock_path)
+                unsafe_lock = stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)
+            except FileNotFoundError:
+                unsafe_lock = False
+            if not unsafe_lock:
+                flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+                fd = os.open(lock_path, flags, 0o600)
+                f_st = os.fstat(fd)
+                if stat.S_ISREG(f_st.st_mode):
+                    os.fchmod(fd, 0o600)
+                    if fcntl is not None:
+                        deadline = time.monotonic() + max(0.0, timeout)
+                        while True:
+                            try:
+                                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                acquired = True
+                                break
+                            except BlockingIOError:
+                                if time.monotonic() >= deadline:
+                                    break
+                                time.sleep(0.02)
+                    else:
+                        acquired = True
+        except OSError:
+            acquired = False
+        if not acquired and fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = None
+    try:
+        yield acquired
+    finally:
+        if acquired and fd is not None:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def load_quota_history(path):
+    """Safely load quota history without following symlinks.
+
+    Returns (accounts_dict, writable) where writable=False if path or any ancestor is unsafe.
+    Corrupt JSON or oversized files recover cleanly to empty history.
+    """
+    path = _valid_history_path(path)
+    if path is None:
+        return {}, False
+    parent_status, _ = _inspect_history_parent(path.parent)
+    if parent_status == 'unsafe':
+        return {}, False
+    if parent_status == 'missing':
+        return {}, True
+
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return {}, True
+    except OSError:
+        return {}, False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return {}, False
+
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return {}, False
+    try:
+        f_st = os.fstat(fd)
+        if not stat.S_ISREG(f_st.st_mode):
+            return {}, False
+        if f_st.st_size > MAX_HISTORY_BYTES:
+            return {}, True
+        raw = bytearray()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            raw.extend(chunk)
+            if len(raw) > MAX_HISTORY_BYTES:
+                return {}, True
+    except OSError:
+        return {}, True
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        doc = json.loads(raw.decode('utf-8'))
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return {}, True
+    if not isinstance(doc, dict):
+        return {}, True
+    raw_accounts = doc.get('accounts')
+    if not isinstance(raw_accounts, dict):
+        return {}, True
+
+    accounts = {}
+    for key, pts in raw_accounts.items():
+        if not _valid_history_key(key) or not isinstance(pts, list):
+            continue
+        cleaned = []
+        for item in pts:
+            pt = _sanitize_history_point(item)
+            if pt is not None:
+                cleaned.append(pt)
+        if cleaned:
+            cleaned.sort(key=lambda p: p['at'])
+            accounts[key] = cleaned[-HISTORY_MAX_POINTS:]
+    return _trim_accounts_by_recency(accounts, HISTORY_MAX_ACCOUNTS), True
+
+
+def save_quota_history(path, accounts):
+    """Atomically persist hashed quota history with 0o700 dir and 0o600 file permissions."""
+    path = _valid_history_path(path)
+    if path is None or not _validate_history_parent(path.parent, create=True):
+        return False
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+
+    safe_accounts = {}
+    for key, pts in accounts.items():
+        if not _valid_history_key(key) or not isinstance(pts, list):
+            continue
+        valid_pts = [p for p in (_sanitize_history_point(item) for item in pts) if p is not None]
+        if valid_pts:
+            valid_pts.sort(key=lambda p: p['at'])
+            safe_accounts[key] = valid_pts[-HISTORY_MAX_POINTS:]
+    safe_accounts = _trim_accounts_by_recency(safe_accounts, HISTORY_MAX_ACCOUNTS)
+
+    payload = _serialize_history_bounded(safe_accounts, MAX_HISTORY_BYTES)
+    if payload is None:
+        return False
+
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix='.quota-history.', suffix='.tmp', delete=False
+        ) as f:
+            tmp_name = f.name
+            os.fchmod(f.fileno(), 0o600)
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return False
+        except FileNotFoundError:
+            pass
+        os.replace(tmp_name, path)
+        tmp_name = None
+        return True
+    except OSError:
+        return False
+    finally:
+        if tmp_name is not None:
+            try:
+                Path(tmp_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _append_history_point(points, point):
+    """Append snapshot point unless debounced (<60s with identical rem/reset values)."""
+    if not points:
+        points.append(point)
+        return True
+    prev = points[-1]
+    same_values = (
+        prev.get('s_rem') == point.get('s_rem')
+        and prev.get('s_res') == point.get('s_res')
+        and prev.get('w_rem') == point.get('w_rem')
+        and prev.get('w_res') == point.get('w_res')
+    )
+    if same_values and abs(point['at'] - prev['at']) < HISTORY_DEBOUNCE_SECONDS:
+        return False
+    if point['at'] <= prev['at']:
+        if same_values:
+            return False
+        for existing in points:
+            if (existing['at'] == point['at']
+                    and existing.get('s_rem') == point.get('s_rem')
+                    and existing.get('s_res') == point.get('s_res')
+                    and existing.get('w_rem') == point.get('w_rem')
+                    and existing.get('w_res') == point.get('w_res')):
+                return False
+    points.append(point)
+    points.sort(key=lambda p: p['at'])
+    return True
+
+
+def _prune_history(accounts, now_ts):
+    cutoff = now_ts - HISTORY_RETENTION_SECONDS
+    pruned = {}
+    for key, pts in accounts.items():
+        if not _valid_history_key(key):
+            continue
+        kept = [p for p in pts if p['at'] >= cutoff]
+        if kept:
+            kept.sort(key=lambda p: p['at'])
+            pruned[key] = kept[-HISTORY_MAX_POINTS:]
+    return pruned
+
+
+def _downsample_history(samples, max_points=HISTORY_OUTPUT_MAX_POINTS):
+    if len(samples) <= max_points:
+        return samples
+    tail_count = min(24, max_points // 2)
+    head_quota = max_points - tail_count
+    head = samples[:-tail_count]
+    tail = samples[-tail_count:]
+    if head_quota <= 1 or len(head) <= head_quota:
+        selected_head = head[:head_quota]
+    else:
+        step = (len(head) - 1) / float(head_quota - 1)
+        indices = []
+        seen = set()
+        for i in range(head_quota):
+            idx = int(round(i * step))
+            if idx not in seen:
+                seen.add(idx)
+                indices.append(idx)
+        selected_head = [head[idx] for idx in indices]
+    return selected_head + tail
+
+
+def _extract_window_history(points, win, window_seconds, reset_tolerance, upper_at, rem_key, res_key):
+    if not isinstance(win, dict):
+        return []
+    reset_at = win.get('reset')
+    if not number(reset_at, 4102444800) or reset_at <= 0:
+        return []
+    reset_val = float(reset_at)
+    window_start = reset_val - window_seconds
+    filtered = []
+    for p in points:
+        rem = p.get(rem_key)
+        if rem is None:
+            continue
+        p_at = p['at']
+        if p_at > upper_at:
+            continue
+        p_res = p.get(res_key)
+        if p_res is not None:
+            if abs(p_res - reset_val) > reset_tolerance:
+                continue
+            if p_at < window_start - reset_tolerance:
+                continue
+        else:
+            if p_at < window_start:
+                continue
+        filtered.append(dict(at=p_at, rem=rem))
+    return _downsample_history(filtered, HISTORY_OUTPUT_MAX_POINTS)
+
+
+def update_quota_history(rows, codex, bindings, codex_base=None, now_ts=None, history_file=None):
+    """Record current hashed quota snapshots and attach filtered shortHistory/weekHistory."""
+    current_ts = time.time() if now_ts is None else float(now_ts)
+    path = history_file_path(history_file)
+    if path is None:
+        return
+
+    offset = len(rows) if codex_base is None else codex_base
+    identified = []
+    for i, row in list(enumerate(rows)) + [(offset + r['slot'], r) for r in codex]:
+        if row is not None and i in bindings and not row.get('accountUnverified'):
+            key = bindings[i]
+            if _valid_history_key(key):
+                identified.append((key, row))
+
+    parent_status, _ = _inspect_history_parent(path.parent)
+    if parent_status == 'unsafe':
+        return
+    if not identified and (parent_status == 'missing' or not path.exists()):
+        return
+
+    with _history_file_lock(path) as acquired:
+        if not acquired:
+            return
+        accounts, writable = load_quota_history(path)
+        pruned_initial = _prune_history(accounts, current_ts)
+        changed = pruned_initial != accounts
+        accounts = pruned_initial
+
+        for key, row in identified:
+            at = row.get('at')
+            if not number(at, 4102444800) or at <= 0:
+                continue
+            short_w = row.get('short') if isinstance(row.get('short'), dict) else None
+            week_w = row.get('week') if isinstance(row.get('week'), dict) else None
+            pt = _sanitize_history_point(dict(
+                at=at,
+                s_rem=short_w.get('left') if short_w else None,
+                s_res=short_w.get('reset') if short_w else None,
+                w_rem=week_w.get('left') if week_w else None,
+                w_res=week_w.get('reset') if week_w else None,
+            ))
+            if pt is None or pt['at'] < current_ts - HISTORY_RETENTION_SECONDS:
+                continue
+            pts = accounts.setdefault(key, [])
+            if _append_history_point(pts, pt):
+                changed = True
+
+        accounts = _trim_accounts_by_recency(_prune_history(accounts, current_ts), HISTORY_MAX_ACCOUNTS)
+        if writable and (changed or (identified and not path.exists())):
+            save_quota_history(path, accounts)
+
+    for key, row in identified:
+        pts = accounts.get(key, [])
+        row_at = row.get('at')
+        upper_at = float(row_at) if number(row_at, 4102444800) else current_ts
+        short_hist = _extract_window_history(
+            pts, row.get('short'), SHORT_WINDOW_SECONDS, 300, upper_at, 's_rem', 's_res')
+        week_hist = _extract_window_history(
+            pts, row.get('week'), WEEK_WINDOW_SECONDS, 3600, upper_at, 'w_rem', 'w_res')
+        if short_hist:
+            row['shortHistory'] = short_hist
+        if week_hist:
+            row['weekHistory'] = week_hist
+
+
+def local(*, read_cli=False, history_file=None):
     rows = []
     bindings = {}
     if read_cli:
@@ -1849,6 +2378,12 @@ def local(*, read_cli=False):
     try:
         bind_rows(rows, codex, bindings, STATE / 'display-codes.json', codex_base=codex_base)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    try:
+        update_quota_history(
+            rows, codex, bindings, codex_base=codex_base,
+            now_ts=now.timestamp(), history_file=history_file)
+    except Exception:
         pass
     return dict(local=cost, codex=codex + anonymous, rows=rows, sessions=sessions)
 

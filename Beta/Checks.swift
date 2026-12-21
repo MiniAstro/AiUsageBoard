@@ -752,6 +752,31 @@ import Foundation
         )
         precondition(betaSnap.accountRows.count == 1 && betaSnap.service(at: 0) == "Codex")
 
+        // --- BurnForecast compatibility checks in Beta target ---
+        let bfNow = Date(timeIntervalSince1970: 1_766_350_000)
+        let bfReset = bfNow.addingTimeInterval(10_800) // 3h left of 5h -> ideal 60%
+        let bfLive = BurnForecast.compute(
+            remainingPct: 40, resetAt: bfReset, windowSeconds: 18_000,
+            measuredAt: bfNow, now: bfNow,
+            displayState: .measured(Limit(left: 40, reset: bfReset.timeIntervalSince1970)),
+            history: [QuotaSample(at: bfNow.timeIntervalSince1970 - 1800, rem: 55), QuotaSample(at: bfNow.timeIntervalSince1970, rem: 40)]
+        )!
+        precondition(bfLive.source == .live && bfLive.status == .danger && abs((bfLive.idealRemainingPct ?? 0) - 60.0) < 0.01)
+        let bfFallback = BurnForecast.compute(
+            remainingPct: 70, resetAt: bfReset, windowSeconds: 18_000,
+            measuredAt: bfNow, now: bfNow,
+            displayState: .measured(Limit(left: 70, reset: bfReset.timeIntervalSince1970)),
+            history: []
+        )!
+        precondition(bfFallback.source == .windowAverage && bfFallback.status == .comfortable)
+        precondition(BurnForecast.compute(remainingPct: 70, resetAt: bfReset, windowSeconds: 18_000, measuredAt: bfNow, now: bfNow, displayState: .stale, history: []) == nil)
+        let bfExhausted = BurnForecast.compute(
+            limit: Limit(left: 0, reset: bfReset.timeIntervalSince1970),
+            window: .fiveHour, measuredAt: bfNow.timeIntervalSince1970 - 3600,
+            now: bfNow.timeIntervalSince1970, history: nil
+        )!
+        precondition(bfExhausted.status == .exhausted)
+
         print("Native fixture checks passed")
     }
 }

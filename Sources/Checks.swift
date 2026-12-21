@@ -335,5 +335,241 @@ import Foundation
         precondition(ServiceBrand.isCriticalQuota(left: 0) && ServiceBrand.isCriticalQuota(left: 10) && !ServiceBrand.isCriticalQuota(left: 11))
         let darkPalette = ShadcnTheme(isDark: true)
         precondition(darkPalette.mutedHex == 0x18181B && darkPalette.secondaryHex == 0x18181B && darkPalette.borderHex == 0x27272A && darkPalette.mutedHex != darkPalette.borderHex)
+
+        // --- BurnForecast unit tests ---
+        let baseDate = ISO8601DateFormatter().date(from: "2026-12-22T03:00:00Z")! // 12:00 KST (Tue)
+        let baseEpoch = baseDate.timeIntervalSince1970
+        let reset5h = baseDate.addingTimeInterval(3 * 3600) // 15:00 KST (2h elapsed, 3h left -> ideal 60%)
+        let measuredLimit5h = Limit(left: 50, reset: reset5h.timeIntervalSince1970)
+        let measuredState5h = QuotaDisplayState.measured(measuredLimit5h)
+
+        // 1. Ideal pace tick calculation & clamp
+        let liveHistory5h = [
+            QuotaSample(at: baseEpoch - 1800, rem: 65), // 30m ago: 65%
+            QuotaSample(at: baseEpoch, rem: 50),        // now: 50% -> 15% / 0.5h = 30%/h
+        ]
+        let fLive = BurnForecast.compute(
+            remainingPct: 50, resetAt: reset5h, windowSeconds: 18_000,
+            measuredAt: baseDate, now: baseDate, displayState: measuredState5h, history: liveHistory5h
+        )!
+        precondition(abs((fLive.idealRemainingPct ?? -1) - 60.0) < 0.01)
+        precondition(fLive.source == .live)
+        precondition(abs((fLive.burnRatePerHour ?? 0) - 30.0) < 0.01)
+        precondition(fLive.status == .danger) // ETA = 1.667h = 100m vs 180m left (<= 80% of 180m)
+        precondition(fLive.rateText == "30.0%/시간")
+        precondition(fLive.compactSummary(calendar: seoulCal) == "오늘 13:40 소진 예상")
+
+        // 2. Under-1-hour ETA formats as "N분 뒤 소진 예상"
+        let fastHistory = [
+            QuotaSample(at: baseEpoch - 1200, rem: 35), // 20m ago: 35%
+            QuotaSample(at: baseEpoch, rem: 15),        // now: 15% -> 60%/h -> ETA 15m
+        ]
+        let fSoon = BurnForecast.compute(
+            remainingPct: 15, resetAt: reset5h, windowSeconds: 18_000,
+            measuredAt: baseDate, now: baseDate,
+            displayState: .measured(Limit(left: 15, reset: reset5h.timeIntervalSince1970)),
+            history: fastHistory
+        )!
+        precondition(fSoon.status == .danger && fSoon.compactSummary(calendar: seoulCal) == "15분 뒤 소진 예상")
+
+        // 3. Warning (exhausts before reset margin, but >1h away and >80% of remaining time)
+        // Remaining time = 3h (180m), margin = 5m. ETA = 160m (2h40m): 160 < 175 and 160 > 144 (0.8*180) and > 60m.
+        // Need rate = 50 / (160/60) = 18.75%/h -> over 30m deltaUsed = 9.375%
+        let warnHistory = [
+            QuotaSample(at: baseEpoch - 1800, rem: 59.375),
+            QuotaSample(at: baseEpoch, rem: 50),
+        ]
+        let fWarn = BurnForecast.compute(
+            remainingPct: 50, resetAt: reset5h, windowSeconds: 18_000,
+            measuredAt: baseDate, now: baseDate, displayState: measuredState5h, history: warnHistory
+        )!
+        precondition(fWarn.source == .live && fWarn.status == .warning)
+        precondition(fWarn.compactSummary(calendar: seoulCal) == "오늘 14:40 소진 예상")
+
+        // 4. Comfortable (lasts past reset with projected remaining %)
+        // 50% left, 3h left, burning 4%/h -> projected at reset = 38%
+        let comfyHistory = [
+            QuotaSample(at: baseEpoch - 3600, rem: 54),
+            QuotaSample(at: baseEpoch, rem: 50),
+        ]
+        let fComfy = BurnForecast.compute(
+            remainingPct: 50, resetAt: reset5h, windowSeconds: 18_000,
+            measuredAt: baseDate, now: baseDate, displayState: measuredState5h, history: comfyHistory
+        )!
+        precondition(fComfy.source == .live && fComfy.status == .comfortable)
+        precondition(abs((fComfy.projectedAtResetPct ?? -1) - 38.0) < 0.1)
+        precondition(fComfy.compactSummary(calendar: seoulCal) == "초기화까지 여유 (~38%)")
+
+        // 5. Recent 90m lookback preferred over older full-window points; falls back to full window when <10m in 90m
+        let mixedLookback = [
+            QuotaSample(at: baseEpoch - 6600, rem: 95), // 110m ago (outside 90m)
+            QuotaSample(at: baseEpoch - 1800, rem: 60), // 30m ago (inside 90m)
+            QuotaSample(at: baseEpoch, rem: 50),        // now -> recent slope = 20%/h
+        ]
+        let fRecentPref = BurnForecast.compute(
+            remainingPct: 50, resetAt: reset5h, windowSeconds: 18_000,
+            measuredAt: baseDate, now: baseDate, displayState: measuredState5h, history: mixedLookback
+        )!
+        precondition(fRecentPref.source == .live && abs((fRecentPref.burnRatePerHour ?? 0) - 20.0) < 0.01)
+
+        let sparseRecent = [
+            QuotaSample(at: baseEpoch - 6600, rem: 90), // 110m ago -> 40% over 110m
+            QuotaSample(at: baseEpoch - 300, rem: 52),  // 5m ago (< 10m min span in 90m)
+            QuotaSample(at: baseEpoch, rem: 50),
+        ]
+        let fFullFallback = BurnForecast.compute(
+            remainingPct: 50, resetAt: reset5h, windowSeconds: 18_000,
+            measuredAt: baseDate, now: baseDate, displayState: measuredState5h, history: sparseRecent
+        )!
+        precondition(fFullFallback.source == .live && abs((fFullFallback.burnRatePerHour ?? 0) - (40.0 / (6600.0 / 3600.0))) < 0.05)
+
+        // 6. Mid-window reset/correction jump (+15% or more) isolates post-jump samples
+        let jumpHistory = [
+            QuotaSample(at: baseEpoch - 5400, rem: 20), // pre-jump
+            QuotaSample(at: baseEpoch - 3600, rem: 90), // +70% jump!
+            QuotaSample(at: baseEpoch, rem: 80),        // post-jump: 10%/h
+        ]
+        let fJump = BurnForecast.compute(
+            remainingPct: 80, resetAt: reset5h, windowSeconds: 18_000,
+            measuredAt: baseDate, now: baseDate,
+            displayState: .measured(Limit(left: 80, reset: reset5h.timeIntervalSince1970)),
+            history: jumpHistory
+        )!
+        precondition(fJump.source == .live && abs((fJump.burnRatePerHour ?? 0) - 10.0) < 0.01)
+        precondition(fJump.sanitizedSamples.count == 2 && fJump.sanitizedSamples[0].rem == 90)
+
+        // 7. Window-average fallback when only 1 snapshot exists
+        let fWinAvg = BurnForecast.compute(
+            remainingPct: 60, resetAt: reset5h, windowSeconds: 18_000,
+            measuredAt: baseDate, now: baseDate,
+            displayState: .measured(Limit(left: 60, reset: reset5h.timeIntervalSince1970)),
+            history: [QuotaSample(at: baseEpoch, rem: 60)]
+        )!
+        // 2h elapsed, 40% used -> 20%/h -> ETA = 3h == resetAt -> within 5m margin -> comfortable (~0%)
+        precondition(fWinAvg.source == .windowAverage && abs((fWinAvg.burnRatePerHour ?? 0) - 20.0) < 0.01)
+        precondition(fWinAvg.status == .comfortable)
+
+        // 8. Short elapsed / minimal usage anti-overestimation guards
+        let freshReset5h = baseDate.addingTimeInterval(18_000 - 300) // only 5m elapsed (< 10m)
+        let fTooShort = BurnForecast.compute(
+            remainingPct: 90, resetAt: freshReset5h, windowSeconds: 18_000,
+            measuredAt: baseDate, now: baseDate,
+            displayState: .measured(Limit(left: 90, reset: freshReset5h.timeIntervalSince1970)),
+            history: []
+        )!
+        precondition(fTooShort.status == .idle && fTooShort.source == .none && fTooShort.burnRatePerHour == nil)
+        precondition(fTooShort.compactSummary(calendar: seoulCal) == "초기화까지 여유")
+
+        let fUnused = BurnForecast.compute(
+            remainingPct: 99.5, resetAt: reset5h, windowSeconds: 18_000,
+            measuredAt: baseDate, now: baseDate,
+            displayState: .measured(Limit(left: 99.5, reset: reset5h.timeIntervalSince1970)),
+            history: []
+        )!
+        precondition(fUnused.status == .idle && fUnused.burnRatePerHour == nil && fUnused.compactSummary(calendar: seoulCal) == "여유")
+
+        // 9. Weekly window: live rate in %/일 and Korean weekday ETA
+        let reset7d = baseDate.addingTimeInterval(5 * 86_400) // 2 days elapsed, 5 days left
+        let weekHist = [
+            QuotaSample(at: baseEpoch - 43_200, rem: 60), // 12h ago: 60%
+            QuotaSample(at: baseEpoch, rem: 48),          // now: 48% -> 1%/h = 24%/day -> ETA 48h (Thu 12:00 KST)
+        ]
+        let fWeek = BurnForecast.compute(
+            remainingPct: 48, resetAt: reset7d, windowSeconds: 604_800,
+            measuredAt: baseDate, now: baseDate,
+            displayState: .measured(Limit(left: 48, reset: reset7d.timeIntervalSince1970)),
+            history: weekHist
+        )!
+        precondition(fWeek.window == .weekly && fWeek.source == .live && fWeek.status == .danger)
+        precondition(fWeek.rateText == "24.0%/일")
+        precondition(fWeek.compactSummary(calendar: seoulCal) == "목 12:00 소진 예상")
+
+        // 10. 0% exhausted quota keeps forecast even >30 min after measurement when reset is future
+        let exhaustedAt = baseEpoch - 3600
+        let exhaustedReset = baseEpoch + 4800 // 1h 20m left
+        let fExhausted = BurnForecast.compute(
+            limit: Limit(left: 0, reset: exhaustedReset),
+            window: .fiveHour,
+            measuredAt: exhaustedAt,
+            now: baseEpoch,
+            history: []
+        )!
+        precondition(fExhausted.status == .exhausted && fExhausted.remainingPct == 0)
+        precondition(fExhausted.compactSummary(calendar: seoulCal) == "소진됨 · 1시간 20분 뒤 초기화")
+
+        // 11. Stale, unconfirmed, unmeasured, expired, missing reset -> nil
+        precondition(BurnForecast.compute(remainingPct: 50, resetAt: reset5h, windowSeconds: 18_000, measuredAt: baseDate, now: baseDate, displayState: .stale, history: liveHistory5h) == nil)
+        precondition(BurnForecast.compute(remainingPct: 50, resetAt: reset5h, windowSeconds: 18_000, measuredAt: baseDate, now: baseDate, displayState: .unconfirmed, history: liveHistory5h) == nil)
+        precondition(BurnForecast.compute(remainingPct: 50, resetAt: reset5h, windowSeconds: 18_000, measuredAt: baseDate, now: baseDate, displayState: .unmeasured, history: liveHistory5h) == nil)
+        precondition(BurnForecast.compute(remainingPct: 50, resetAt: reset5h, windowSeconds: 18_000, measuredAt: baseDate, now: baseDate, displayState: .expired, history: liveHistory5h) == nil)
+        precondition(BurnForecast.compute(remainingPct: 50, resetAt: nil, windowSeconds: 18_000, measuredAt: baseDate, now: baseDate, displayState: measuredState5h, history: liveHistory5h) == nil)
+        precondition(BurnForecast.compute(remainingPct: 50, resetAt: baseDate, windowSeconds: 18_000, measuredAt: baseDate, now: baseDate, displayState: measuredState5h, history: liveHistory5h) == nil)
+        precondition(BurnForecast.compute(remainingPct: .nan, resetAt: reset5h, windowSeconds: 18_000, measuredAt: baseDate, now: baseDate, displayState: measuredState5h, history: liveHistory5h) == nil)
+
+        // 12. Boundary clamping (remaining > 100 or reset > windowSeconds) & Codable Row compatibility
+        let overWindowReset = baseDate.addingTimeInterval(20_000)
+        let fClamped = BurnForecast.compute(
+            remainingPct: 120, resetAt: overWindowReset, windowSeconds: 18_000,
+            measuredAt: baseDate, now: baseDate,
+            displayState: .measured(Limit(left: 120, reset: overWindowReset.timeIntervalSince1970)),
+            history: []
+        )!
+        precondition(fClamped.remainingPct == 100.0 && fClamped.idealRemainingPct == 100.0 && fClamped.status == .idle)
+
+        let rowJson = #"{"at":1000,"short":{"left":70,"reset":19000},"shortHistory":[{"at":900,"rem":75},{"at":1000,"rem":70}]}"#
+        let decodedRow = try JSONDecoder().decode(Row.self, from: Data(rowJson.utf8))
+        precondition(decodedRow.shortHistory?.count == 2 && decodedRow.weekHistory == nil)
+
+        // 13. [M2] Regression: 3 hours of continuous idle polling at 601s intervals must stay .idle (no false warning)
+        let idleNow = baseDate.addingTimeInterval(3 * 3600) // 3h into 5h window
+        let idleReset = baseDate.addingTimeInterval(5 * 3600) // 2h remaining
+        var idleHist: [QuotaSample] = []
+        var cursor = baseEpoch
+        while cursor <= idleNow.timeIntervalSince1970 {
+            idleHist.append(QuotaSample(at: cursor, rem: 40.0))
+            cursor += 601.0
+        }
+        let fIdleLong = BurnForecast.compute(
+            remainingPct: 40, resetAt: idleReset, windowSeconds: 18_000,
+            measuredAt: idleNow, now: idleNow,
+            displayState: .measured(Limit(left: 40, reset: idleReset.timeIntervalSince1970)),
+            history: idleHist
+        )!
+        precondition(fIdleLong.status == .idle && fIdleLong.source == .none && fIdleLong.burnRatePerHour == nil)
+        precondition(fIdleLong.compactSummary(calendar: seoulCal) == "초기화까지 여유")
+
+        // 14. [L4] Regression: older measuredAt must exclude future history points and keep slope consistent
+        let l4Measured = baseDate.addingTimeInterval(-600) // 10m before now
+        let l4History = [
+            QuotaSample(at: baseEpoch - 2400, rem: 80), // 30m before measuredAt
+            QuotaSample(at: baseEpoch - 600, rem: 65),  // at measuredAt -> 15% over 30m = 30%/h
+            QuotaSample(at: baseEpoch, rem: 40),        // future relative to measuredAt -> must be filtered out
+        ]
+        let fL4 = BurnForecast.compute(
+            remainingPct: 65, resetAt: reset5h, windowSeconds: 18_000,
+            measuredAt: l4Measured, now: baseDate,
+            displayState: .measured(Limit(left: 65, reset: reset5h.timeIntervalSince1970)),
+            history: l4History
+        )!
+        precondition(fL4.source == .live && abs((fL4.burnRatePerHour ?? 0) - 30.0) < 0.01)
+        precondition(fL4.sanitizedSamples.allSatisfy { $0.at <= l4Measured.timeIntervalSince1970 })
+        precondition(fL4.sanitizedSamples.last?.rem == 65.0)
+
+        // 15. [L5] Regression: ETA 59m 40s (3580s) rounds to 60m -> must format as "오늘 HH:mm 소진 예상", never "60분 뒤 소진 예상"
+        // Need rate such that remainingPct / rate * 3600 = 3580 -> with remainingPct = 50, rate = 50 * 3600 / 3580 = 50.27933%/h
+        let rateFor3580s = 50.0 * 3600.0 / 3580.0
+        let hist3580 = [
+            QuotaSample(at: baseEpoch - 1800, rem: 50.0 + rateFor3580s * 0.5),
+            QuotaSample(at: baseEpoch, rem: 50.0),
+        ]
+        let fBoundary60m = BurnForecast.compute(
+            remainingPct: 50.0, resetAt: reset5h, windowSeconds: 18_000,
+            measuredAt: baseDate, now: baseDate,
+            displayState: measuredState5h,
+            history: hist3580
+        )!
+        let boundaryText = fBoundary60m.compactSummary(calendar: seoulCal)
+        precondition(!boundaryText.contains("60분 뒤"))
+        precondition(boundaryText == "오늘 12:59 소진 예상")
     }
 }

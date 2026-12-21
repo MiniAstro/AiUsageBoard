@@ -11,6 +11,7 @@
 		5BD9BAA89159082EDE503412 /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = ADE4BE5B1E09B61D28795523 /* Cocoa.framework */; };
 		6B625371DF4433F09BB0FF64 /* Names.swift in Sources */ = {isa = PBXBuildFile; fileRef = 068CC231CFAA98A9C631174F /* Names.swift */; };
 		6D92AE15CC9B38728224BFE9 /* Board.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B60261CC356DAE94971A64A /* Board.swift */; };
+		9A8B7C6D5E4F3A2B1C0D9E8F /* Forecast.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F2E3D4C5B6A798877665544 /* Forecast.swift */; };
 		6F9AE881613FDE12B4907BE5 /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12F9E1F22E4C0618F4F64F2B /* App.swift */; };
 		77E52D73F79A57DD6DA4B398 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F8BE07466E78109621AEEDE2 /* Assets.xcassets */; };
 		955DC93066F89C81627B70A0 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B45EE59A9A9A2B3DEAFBEFF9 /* PrivacyInfo.xcprivacy */; };
@@ -28,6 +29,7 @@
 		7CD46647CFEDC3A5458BF22C /* Currency.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = Currency.swift; path = Sources/Currency.swift; sourceTree = "<group>"; };
 		87495B645D635FA379023E23 /* Inputs.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = Inputs.swift; path = Beta/Inputs.swift; sourceTree = "<group>"; };
 		8B60261CC356DAE94971A64A /* Board.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = Board.swift; path = Sources/Board.swift; sourceTree = "<group>"; };
+		1F2E3D4C5B6A798877665544 /* Forecast.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = Forecast.swift; path = Sources/Forecast.swift; sourceTree = "<group>"; };
 		ADE4BE5B1E09B61D28795523 /* Cocoa.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Cocoa.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.0.sdk/System/Library/Frameworks/Cocoa.framework; sourceTree = DEVELOPER_DIR; };
 		B45EE59A9A9A2B3DEAFBEFF9 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; includeInIndex = 1; name = PrivacyInfo.xcprivacy; path = Beta/PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		F8BE07466E78109621AEEDE2 /* Assets.xcassets */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = folder.assetcatalog; name = Assets.xcassets; path = Beta/Assets.xcassets; sourceTree = "<group>"; };
@@ -68,6 +70,7 @@
 				69DC36F753E2A67131562744 /* Frameworks */,
 				12F9E1F22E4C0618F4F64F2B /* App.swift */,
 				8B60261CC356DAE94971A64A /* Board.swift */,
+				1F2E3D4C5B6A798877665544 /* Forecast.swift */,
 				068CC231CFAA98A9C631174F /* Names.swift */,
 				7CD46647CFEDC3A5458BF22C /* Currency.swift */,
 				00AE5A5DF42A2B9894BC4C05 /* Collector.swift */,
@@ -155,6 +158,7 @@
 			files = (
 				6F9AE881613FDE12B4907BE5 /* App.swift in Sources */,
 				6D92AE15CC9B38728224BFE9 /* Board.swift in Sources */,
+				9A8B7C6D5E4F3A2B1C0D9E8F /* Forecast.swift in Sources */,
 				6B625371DF4433F09BB0FF64 /* Names.swift in Sources */,
 				BC456010A614148A6108824D /* Currency.swift in Sources */,
 				B1654C5548A667A744784809 /* Collector.swift in Sources */,

@@ -524,6 +524,8 @@ struct Row: Codable {
     var slot: Int? = nil
     var generation: String? = nil
     var code: String? = nil
+    var shortHistory: [QuotaSample]? = nil
+    var weekHistory: [QuotaSample]? = nil
 }
 struct Money: Codable {
     let at, day, month: Double?
@@ -606,6 +608,9 @@ struct Board: View {
     @State private var activeTab: BoardTab = .summary
     @State private var sessionFilter: SessionFilter = .all
     @State private var sessionSort: SessionSort = .recent
+    @State private var expandedRowID: String? = nil
+    @State private var drawerWindow: ForecastWindow = .fiveHour
+    @State private var hoveredRowID: String? = nil
 
     private var theme: ShadcnTheme { ShadcnTheme(scheme: colorScheme) }
     private var rows: [Row?] {
@@ -651,7 +656,33 @@ struct Board: View {
         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.border, lineWidth: 1))
         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
-    private func quotaCell(_ limit: Limit?, _ at: Double?, brand: ServiceBrand) -> some View {
+    private func forecastTextColor(_ status: ForecastStatus) -> Color {
+        switch status {
+        case .danger, .exhausted: theme.destructiveForeground
+        case .warning: theme.warning
+        case .comfortable: theme.success
+        case .idle: theme.mutedForeground
+        }
+    }
+    private func rowKey(_ i: Int, row: Row?) -> String {
+        if let gen = row?.generation, !gen.isEmpty { return gen }
+        return "row:\(i)"
+    }
+    private func toggleExpanded(_ key: String, shortForecast: BurnForecast?, weekForecast: BurnForecast?) {
+        if expandedRowID == key {
+            expandedRowID = nil
+            return
+        }
+        expandedRowID = key
+        if shortForecast != nil && weekForecast == nil {
+            drawerWindow = .fiveHour
+        } else if shortForecast == nil && weekForecast != nil {
+            drawerWindow = .weekly
+        } else if drawerWindow == .weekly && weekForecast == nil {
+            drawerWindow = .fiveHour
+        }
+    }
+    private func quotaCell(_ limit: Limit?, _ at: Double?, brand: ServiceBrand, forecast: BurnForecast? = nil) -> some View {
         let state = QuotaDisplayState.resolve(limit: limit, at: at, now: now)
         let measuredLimit: Limit? = {
             if case .measured(let resolved) = state { return resolved }
@@ -661,8 +692,9 @@ struct Board: View {
         let remaining = max(0, min(100, measuredLimit?.left ?? 0))
         let critical = measured && ServiceBrand.isCriticalQuota(left: measuredLimit?.left)
         let barColor = critical ? theme.destructive : brand.color(dark: theme.isDark)
+        let idealPct = forecast?.idealRemainingPct
 
-        return VStack(alignment: .trailing, spacing: 3) {
+        return VStack(alignment: .trailing, spacing: 2) {
             if let limit = measuredLimit {
                 HStack(spacing: 4) {
                     if critical {
@@ -691,6 +723,7 @@ struct Board: View {
                 ZStack(alignment: .leading) {
                     Capsule(style: .continuous)
                         .fill(theme.muted)
+                        .frame(height: 5)
                         .overlay(
                             Capsule(style: .continuous)
                                 .strokeBorder(critical && remaining == 0 ? theme.destructive.opacity(0.75) : .clear, lineWidth: 1)
@@ -698,13 +731,122 @@ struct Board: View {
                     if measured && remaining > 0 && fillWidth > 0 {
                         Capsule(style: .continuous)
                             .fill(barColor)
-                            .frame(width: fillWidth)
+                            .frame(width: fillWidth, height: 5)
+                    }
+                    if let idealPct, geo.size.width > 0 {
+                        let rawX = geo.size.width * (idealPct / 100)
+                        let clampedX = geo.size.width < 3.5
+                            ? geo.size.width / 2
+                            : min(geo.size.width - 1.75, max(1.75, rawX))
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 1.25, style: .continuous)
+                                .fill(theme.card)
+                                .frame(width: 3.5, height: 10)
+                            RoundedRectangle(cornerRadius: 0.75, style: .continuous)
+                                .fill(theme.foreground.opacity(theme.isDark ? 0.92 : 0.86))
+                                .frame(width: 1.75, height: 9)
+                        }
+                        .position(x: clampedX, y: geo.size.height / 2)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            }
+            .frame(height: 10)
+            if let forecast {
+                Text(forecast.compactSummary())
+                    .font(.system(size: 10, weight: (forecast.status == .danger || forecast.status == .exhausted) ? .semibold : .medium).monospacedDigit())
+                    .foregroundStyle(forecastTextColor(forecast.status))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .truncationMode(.tail)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+    @ViewBuilder
+    private func expandableAccountRow(
+        index i: Int,
+        row: Row?,
+        brand: ServiceBrand,
+        titleText: String,
+        sourceText: String,
+        planText: String?,
+        verticalPadding: CGFloat
+    ) -> some View {
+        let key = rowKey(i, row: row)
+        let shortForecast = BurnForecast.compute(
+            limit: row?.short, window: .fiveHour, measuredAt: row?.at, now: now, history: row?.shortHistory
+        )
+        let weekForecast = BurnForecast.compute(
+            limit: row?.week, window: .weekly, measuredAt: row?.at, now: now, history: row?.weekHistory
+        )
+        let canExpand = shortForecast != nil || weekForecast != nil
+        let isExpanded = canExpand && expandedRowID == key
+        let isHovered = canExpand && hoveredRowID == key
+
+        let rowContent = HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                if canExpand {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(isExpanded ? theme.foreground : theme.mutedForeground.opacity(0.75))
+                        .frame(width: 9)
+                } else {
+                    Color.clear.frame(width: 9, height: 9)
+                }
+                Circle()
+                    .fill(brand.color(dark: theme.isDark))
+                    .frame(width: 7, height: 7)
+                HStack(spacing: 4) {
+                    Text(titleText)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(theme.foreground)
+                    Text(sourceText)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(theme.mutedForeground)
+                    if let planText {
+                        Text(planText)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(theme.mutedForeground)
                     }
                 }
             }
-            .frame(height: 5)
+            .frame(width: 204, alignment: .leading)
+            quotaCell(row?.short, row?.at, brand: brand, forecast: shortForecast)
+            quotaCell(row?.week, row?.at, brand: brand, forecast: weekForecast)
         }
-        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.horizontal, 12)
+        .padding(.vertical, verticalPadding)
+        .background(isHovered && !isExpanded ? theme.muted.opacity(theme.isDark ? 0.35 : 0.45) : .clear)
+        .contentShape(Rectangle())
+
+        VStack(spacing: 0) {
+            if canExpand {
+                Button {
+                    toggleExpanded(key, shortForecast: shortForecast, weekForecast: weekForecast)
+                } label: {
+                    rowContent
+                }
+                .buttonStyle(.plain)
+                .onHover { inside in
+                    if inside { hoveredRowID = key } else if hoveredRowID == key { hoveredRowID = nil }
+                }
+                .accessibilityLabel(titleText + (isExpanded ? " 소진 예측 접기" : " 소진 예측 펼치기"))
+            } else {
+                rowContent
+            }
+
+            if isExpanded {
+                Rectangle().fill(theme.border.opacity(0.65)).frame(height: 1)
+                BurnForecastDrawer(
+                    shortForecast: shortForecast,
+                    weekForecast: weekForecast,
+                    brand: brand,
+                    theme: theme,
+                    selectedWindow: $drawerWindow
+                )
+            }
+        }
     }
     private func summaryCell(_ summary: ServiceSummary, window: SummaryWindow) -> some View {
         let display = summary.cellDisplay(now: now, window: window, currency: currency)
@@ -1005,31 +1147,15 @@ struct Board: View {
                             if i > 0 {
                                 Rectangle().fill(theme.border.opacity(0.45)).frame(height: 1).padding(.leading, 12)
                             }
-                            HStack(spacing: 10) {
-                                HStack(spacing: 7) {
-                                    Circle()
-                                        .fill(ServiceBrand.codex.color(dark: theme.isDark))
-                                        .frame(width: 7, height: 7)
-                                    HStack(spacing: 4) {
-                                        Text(row?.accountUnverified == true ? "계정 미확인" : names.title(i, row: row))
-                                            .font(.system(size: 12.5, weight: .semibold))
-                                            .foregroundStyle(theme.foreground)
-                                        Text("Codex")
-                                            .font(.system(size: 10.5, weight: .medium))
-                                            .foregroundStyle(theme.mutedForeground)
-                                        if row?.accountUnverified != true {
-                                            Text(plan(i))
-                                                .font(.system(size: 10.5))
-                                                .foregroundStyle(theme.mutedForeground)
-                                        }
-                                    }
-                                }
-                                .frame(width: 204, alignment: .leading)
-                                quotaCell(row?.short, row?.at, brand: .codex)
-                                quotaCell(row?.week, row?.at, brand: .codex)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
+                            expandableAccountRow(
+                                index: i,
+                                row: row,
+                                brand: .codex,
+                                titleText: row?.accountUnverified == true ? "계정 미확인" : names.title(i, row: row),
+                                sourceText: "Codex",
+                                planText: row?.accountUnverified == true ? nil : plan(i),
+                                verticalPadding: 7
+                            )
                         }
                     }
 
@@ -1196,8 +1322,8 @@ struct Board: View {
 
                 Rectangle().fill(theme.border).frame(height: 1)
 
-                VStack(spacing: 0) {
-                    let entries = snapshot?.visibleIndices ?? []
+                let entries = snapshot?.visibleIndices ?? []
+                let rowsBody = VStack(spacing: 0) {
                     if entries.isEmpty && plans.profiles.isEmpty {
                         HStack {
                             Text(snapshot == nil ? "계정 한도를 확인하는 중…" : "감지된 계정 한도 없음 · Claude Code, Codex 또는 Gemini CLI 로그인 시 자동 표시")
@@ -1221,31 +1347,15 @@ struct Board: View {
                                     Rectangle().fill(theme.border.opacity(0.45)).frame(height: 1).padding(.leading, 12)
                                 }
                             }
-                            HStack(spacing: 10) {
-                                HStack(spacing: 7) {
-                                    Circle()
-                                        .fill(brand.color(dark: theme.isDark))
-                                        .frame(width: 7, height: 7)
-                                    HStack(spacing: 4) {
-                                        Text(row?.accountUnverified == true ? "계정 미확인" : names.title(i, row: row))
-                                            .font(.system(size: 12.5, weight: .semibold))
-                                            .foregroundStyle(theme.foreground)
-                                        Text(row?.sourceLabel ?? (svc == "Codex" ? (row?.cliSnapshot == true ? "Codex CLI" : "Codex") : svc))
-                                            .font(.system(size: 10.5, weight: .medium))
-                                            .foregroundStyle(theme.mutedForeground)
-                                        if row?.accountUnverified != true {
-                                            Text(plan(i))
-                                                .font(.system(size: 10.5))
-                                                .foregroundStyle(theme.mutedForeground)
-                                        }
-                                    }
-                                }
-                                .frame(width: 204, alignment: .leading)
-                                quotaCell(row?.short, row?.at, brand: brand)
-                                quotaCell(row?.week, row?.at, brand: brand)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
+                            expandableAccountRow(
+                                index: i,
+                                row: row,
+                                brand: brand,
+                                titleText: row?.accountUnverified == true ? "계정 미확인" : names.title(i, row: row),
+                                sourceText: row?.sourceLabel ?? (svc == "Codex" ? (row?.cliSnapshot == true ? "Codex CLI" : "Codex") : svc),
+                                planText: row?.accountUnverified == true ? nil : plan(i),
+                                verticalPadding: 6
+                            )
                         }
                     }
                     let hasPriorEntries = !entries.isEmpty
@@ -1275,6 +1385,26 @@ struct Board: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                     }
+                }
+                let hasActiveExpandedRow = expandedRowID != nil && entries.contains { i in
+                    let row = rows[i]
+                    guard rowKey(i, row: row) == expandedRowID else { return false }
+                    let s = BurnForecast.compute(
+                        limit: row?.short, window: .fiveHour, measuredAt: row?.at, now: now, history: row?.shortHistory
+                    )
+                    if s != nil { return true }
+                    let w = BurnForecast.compute(
+                        limit: row?.week, window: .weekly, measuredAt: row?.at, now: now, history: row?.weekHistory
+                    )
+                    return w != nil
+                }
+                if entries.count + plans.profiles.count > 6 {
+                    ScrollView {
+                        rowsBody
+                    }
+                    .frame(height: hasActiveExpandedRow ? 390 : 300)
+                } else {
+                    rowsBody
                 }
             }
             .background(theme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))

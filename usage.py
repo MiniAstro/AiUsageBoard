@@ -10,6 +10,8 @@ import os
 import re
 import secrets
 import select
+import signal
+import stat
 import string
 import subprocess
 import sys
@@ -23,8 +25,10 @@ HOME = Path.home()
 STATE = HOME / 'Library/Application Support/UsageBoard'
 
 MAX_CRED_BYTES = 1048576
+MAX_CLAUDE_CONFIG_BYTES = 4 * 1024 * 1024
 MAX_SESSION_BYTES = 50 * 1024 * 1024
 MAX_META_BYTES = 262144
+MAX_TEAMAI_BYTES = 1048576
 
 
 def atomic(path, value):
@@ -64,6 +68,15 @@ def number(x, limit):
 def window(used, reset):
     if number(used, 100):
         return dict(left=round(100 - used, 9), reset=reset if number(reset, 4102444800) else None)
+
+
+def team_window(windows, key):
+    if not isinstance(windows, dict):
+        return None
+    w = windows.get(key)
+    if isinstance(w, dict) and number(w.get('usage'), 1):
+        return window(100 * w['usage'], epoch(w.get('resetsAt')))
+    return None
 
 
 def digest(s):
@@ -166,7 +179,30 @@ def service_slots(rows, path):
     return ordered
 
 
-def _extract_claude_oauth(raw, now=None):
+def _read_claude_account_ids(config_file):
+    """Extract allowlisted (accountUuid, organizationUuid) from a Claude config file in memory."""
+    raw = _safe_read_file(config_file, MAX_CLAUDE_CONFIG_BYTES)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    oa = data.get('oauthAccount')
+    if not isinstance(oa, dict):
+        return None
+    au = oa.get('accountUuid')
+    ou = oa.get('organizationUuid')
+    au_val = au if isinstance(au, str) and bool(au.strip()) and au == au.strip() else None
+    ou_val = ou if isinstance(ou, str) and bool(ou.strip()) and ou == ou.strip() else None
+    if au_val is None and ou_val is None:
+        return None
+    return (au_val, ou_val)
+
+
+def _extract_claude_oauth(raw, now=None, fallback_ids=None):
     """Parse local Claude Code OAuth credentials in memory. Never persist tokens."""
     if not isinstance(raw, dict):
         return None
@@ -182,16 +218,29 @@ def _extract_claude_oauth(raw, now=None):
     ou = oauth.get('organizationUuid')
     au_ok = isinstance(au, str) and bool(au.strip()) and au == au.strip()
     ou_ok = isinstance(ou, str) and bool(ou.strip()) and ou == ou.strip()
+    if fallback_ids is not None and (not au_ok or not ou_ok):
+        fb_au, fb_ou = fallback_ids
+        fb_au_ok = isinstance(fb_au, str) and bool(fb_au.strip()) and fb_au == fb_au.strip()
+        fb_ou_ok = isinstance(fb_ou, str) and bool(fb_ou.strip()) and fb_ou == fb_ou.strip()
+        if not au_ok and not ou_ok:
+            if fb_au_ok:
+                au, au_ok = fb_au, True
+            if fb_ou_ok:
+                ou, ou_ok = fb_ou, True
+        elif au_ok and not ou_ok and fb_ou_ok and (not fb_au_ok or fb_au == au):
+            ou, ou_ok = fb_ou, True
+        elif ou_ok and not au_ok and fb_au_ok and (not fb_ou_ok or fb_ou == ou):
+            au, au_ok = fb_au, True
     if au_ok and ou_ok:
-        account_hash = digest(au + ':' + ou)
+        account_hash, has_identity = digest(au + ':' + ou), True
     elif au_ok:
-        account_hash = digest('claude-oauth:' + au)
+        account_hash, has_identity = digest('claude-oauth:' + au), True
     elif ou_ok:
-        account_hash = digest('claude-oauth-org:' + ou)
+        account_hash, has_identity = digest('claude-oauth-org:' + ou), True
     else:
-        account_hash = digest('claude-oauth:local')
+        account_hash, has_identity = digest('claude-oauth:local'), False
     plan_fields = claude_plan_fields(oauth.get('rateLimitTier'), oauth.get('subscriptionType'))
-    return dict(token=token, hash=account_hash, plan_fields=plan_fields)
+    return dict(token=token, hash=account_hash, has_identity=has_identity, plan_fields=plan_fields)
 
 
 def _record_keychain_backoff(backoff_file, until):
@@ -212,7 +261,7 @@ def _record_keychain_backoff(backoff_file, until):
         pass
 
 
-def _read_claude_keychain(service_name, state_dir=None, now=None):
+def _read_claude_keychain(service_name, state_dir=None, now=None, fallback_ids=None):
     if sys.platform != 'darwin':
         return None
     backoff_file = (state_dir / '.claude-keychain-backoff') if state_dir is not None else None
@@ -242,7 +291,8 @@ def _read_claude_keychain(service_name, state_dir=None, now=None):
             return None
         if not secret.stdout or len(secret.stdout) > MAX_CRED_BYTES:
             return None
-        return _extract_claude_oauth(json.loads(secret.stdout.decode('utf-8')), now=now)
+        return _extract_claude_oauth(
+            json.loads(secret.stdout.decode('utf-8')), now=now, fallback_ids=fallback_ids)
     except subprocess.TimeoutExpired:
         _record_keychain_backoff(backoff_file, current + 1800)
         return None
@@ -253,17 +303,19 @@ def _read_claude_keychain(service_name, state_dir=None, now=None):
 def read_claude_oauth_credentials(home=None, state_dir=None, now=None):
     """Read local Claude Code OAuth token safely without blocking or leaking secrets."""
     root = HOME if home is None else home
+    fallback_ids = _read_claude_account_ids(root / '.claude.json')
     claude_dir = root / '.claude'
     if not claude_dir.is_symlink() and claude_dir.is_dir():
         raw = _safe_read_file(claude_dir / '.credentials.json', MAX_CRED_BYTES)
         if raw is not None:
             try:
-                creds = _extract_claude_oauth(json.loads(raw), now=now)
+                creds = _extract_claude_oauth(json.loads(raw), now=now, fallback_ids=fallback_ids)
                 if creds is not None:
                     return creds
             except (ValueError, TypeError):
                 pass
-    return _read_claude_keychain('Claude Code-credentials', state_dir=state_dir, now=now)
+    return _read_claude_keychain(
+        'Claude Code-credentials', state_dir=state_dir, now=now, fallback_ids=fallback_ids)
 
 
 def read_all_claude_oauth_credentials(home=None, state_dir=None, now=None):
@@ -281,12 +333,31 @@ def read_all_claude_oauth_credentials(home=None, state_dir=None, now=None):
         try:
             if (extra_path.is_absolute() and not extra_path.is_symlink()
                     and extra_path.is_dir() and extra_path.resolve() != (root / '.claude').resolve()):
+                # Only pair custom CLAUDE_CONFIG_DIR with its own .claude.json; never mix with ~/.claude.json.
+                extra_ids = _read_claude_account_ids(extra_path / '.claude.json')
+                creds = None
                 raw = _safe_read_file(extra_path / '.credentials.json', MAX_CRED_BYTES)
                 if raw is not None:
-                    creds = _extract_claude_oauth(json.loads(raw), now=now)
-                    if creds is not None and creds['hash'] not in seen:
-                        seen.add(creds['hash'])
-                        found.append(creds)
+                    try:
+                        creds = _extract_claude_oauth(json.loads(raw), now=now, fallback_ids=extra_ids)
+                    except (ValueError, TypeError):
+                        pass
+                if creds is None:
+                    resolved_str = str(extra_path.resolve())
+                    kc_suffixes = []
+                    for candidate_str in (resolved_str, extra_dir):
+                        suffix = hashlib.sha256(candidate_str.encode()).hexdigest()[:8]
+                        if suffix not in kc_suffixes:
+                            kc_suffixes.append(suffix)
+                    for suffix in kc_suffixes:
+                        creds = _read_claude_keychain(
+                            'Claude Code-credentials-' + suffix,
+                            state_dir=state_dir, now=now, fallback_ids=extra_ids)
+                        if creds is not None:
+                            break
+                if creds is not None and creds['hash'] not in seen:
+                    seen.add(creds['hash'])
+                    found.append(creds)
         except (OSError, ValueError, TypeError):
             pass
     return found
@@ -349,9 +420,14 @@ def current_claude_oauth(home=None, state_dir=None):
     return parse_claude_oauth_usage(payload, time.time(), creds['hash'], creds.get('plan_fields'))
 
 
-def current_claude_accounts(home=None, state_dir=None):
+def current_claude_accounts(home=None, state_dir=None, skip_hashes=None, require_identity=False):
     rows = []
+    skipped = skip_hashes or set()
     for creds in read_all_claude_oauth_credentials(home=home, state_dir=state_dir):
+        if creds['hash'] in skipped:
+            continue
+        if require_identity and not creds.get('has_identity', True):
+            continue
         payload = fetch_claude_oauth_usage(creds['token'])
         if payload is None:
             continue
@@ -1336,15 +1412,204 @@ def scan(home, now, audit=None, sessions_out=None):
 def cli_environment(binary):
     # Finder launches with a minimal PATH. Prefer the existing local mise install.
     node = HOME / '.local/share/mise/installs/node'
-    bins = sorted(node.glob('*/bin'), key=lambda p: p.stat().st_mtime, reverse=True) if node.is_dir() else []
+    bins = []
+    try:
+        if node.is_dir():
+            bins = sorted(node.glob('*/bin'), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        bins = []
     paths = [str(p) for p in bins if (p / binary).is_file()]
     env = os.environ.copy()
-    env['PATH'] = os.pathsep.join(paths + [str(HOME / '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin',
-                                          '/usr/bin', '/bin'] + [p for p in env.get('PATH', '').split(os.pathsep)
-                                                               if os.path.isabs(p)])
+    env['PATH'] = os.pathsep.join(paths + [
+        str(HOME / '.local/share/mise/shims'),
+        str(HOME / '.local/bin'),
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+        '/usr/bin',
+        '/bin',
+    ] + [p for p in env.get('PATH', '').split(os.pathsep) if os.path.isabs(p)])
     if binary == 'codex':
         env['PATH'] += os.pathsep + '/Applications/Codex.app/Contents/Resources'
     return env
+
+
+def find_teamai(env=None):
+    """Safely locate optional `teamai` CLI across PATH, Homebrew, ~/.local/bin, and mise Node."""
+    search_env = cli_environment('teamai') if env is None else env
+    seen = set()
+    for raw_dir in search_env.get('PATH', '').split(os.pathsep):
+        if not raw_dir or not os.path.isabs(raw_dir) or raw_dir in seen:
+            continue
+        seen.add(raw_dir)
+        dir_path = Path(raw_dir)
+        cand = dir_path / 'teamai'
+        try:
+            if not cand.exists():
+                continue
+            if dir_path.stat().st_mode & 0o002:
+                continue
+            if dir_path.resolve(strict=True).stat().st_mode & 0o002:
+                continue
+            resolved = cand.resolve(strict=True)
+            st = resolved.stat()
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_mode & 0o002:
+                continue
+            if resolved.parent.stat().st_mode & 0o002:
+                continue
+            if not os.access(resolved, os.X_OK):
+                continue
+            return str(cand)
+        except (OSError, RuntimeError):
+            continue
+    return None
+
+
+def _kill_process_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except (subprocess.SubprocessError, OSError):
+        pass
+
+
+def fetch_teamai_usage(timeout=12):
+    """Optional, non-blocking read-only TeamAI query with strict full email redaction."""
+    proc = None
+    try:
+        env = cli_environment('teamai')
+        binary = find_teamai(env)
+        if not binary:
+            return None
+        deadline = time.monotonic() + timeout
+        proc = subprocess.Popen(
+            [binary, 'usage', '--json', '--redact', 'full'],
+            cwd='/',
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+        chunks = bytearray()
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired([binary, 'usage'], timeout)
+            ready, _, _ = select.select([proc.stdout], [], [], left)
+            if not ready:
+                raise subprocess.TimeoutExpired([binary, 'usage'], timeout)
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            if len(chunks) + len(chunk) > MAX_TEAMAI_BYTES:
+                _kill_process_group(proc)
+                return None
+            chunks.extend(chunk)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired([binary, 'usage'], timeout)
+        if proc.wait(timeout=left) != 0 or not chunks:
+            return None
+        payload = json.loads(chunks.decode('utf-8'))
+        return payload if isinstance(payload, dict) else None
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            _kill_process_group(proc)
+        return None
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, UnicodeDecodeError):
+        if proc is not None and proc.poll() is None:
+            _kill_process_group(proc)
+        return None
+    finally:
+        if proc is not None and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+
+def parse_teamai_usage(payload):
+    """Parse dynamic N Claude accounts and optional Gemini quota from TeamAI output.
+
+    TeamAI Codex entries are intentionally ignored; Codex is collected exclusively from
+    the local Codex CLI and local session logs. Never retain emails, labels, or raw IDs.
+    """
+    if not isinstance(payload, dict):
+        return [], None, set()
+    claude_rows = []
+    dedup_hashes = set()
+    providers = payload.get('providers')
+    claude_section = providers.get('claude') if isinstance(providers, dict) else None
+    accounts = claude_section.get('accounts') if isinstance(claude_section, dict) else None
+    if isinstance(accounts, list):
+        id_counts = Counter(
+            a.get('id') for a in accounts
+            if isinstance(a, dict) and isinstance(a.get('id'), str)
+        )
+        for a in accounts:
+            if not isinstance(a, dict):
+                continue
+            aid = a.get('id')
+            if (not isinstance(aid, str) or not aid.strip() or aid != aid.strip()
+                    or id_counts[aid] != 1 or a.get('enabled') is False
+                    or a.get('error') or a.get('measureError')):
+                continue
+            w = a.get('windows')
+            if not isinstance(w, dict):
+                continue
+            at = epoch(a.get('measuredAt'))
+            if at is None:
+                continue
+            short = team_window(w, '5h')
+            week = team_window(w, '7d')
+            if short is None and week is None:
+                continue
+            h = digest(aid)
+            row = dict(at=at, service='Claude', _hash=h, short=short, week=week)
+            row.update(claude_plan_fields(a.get('plan'), a.get('subscriptionType')))
+            claude_rows.append(row)
+            dedup_hashes.add(h)
+            if ':' in aid:
+                au, ou = aid.split(':', 1)
+                if au.strip() and au == au.strip():
+                    dedup_hashes.add(digest('claude-oauth:' + au))
+                if ou.strip() and ou == ou.strip():
+                    dedup_hashes.add(digest('claude-oauth-org:' + ou))
+            else:
+                dedup_hashes.add(digest('claude-oauth:' + aid))
+
+    gemini_row = None
+    g = payload.get('gemini')
+    if not isinstance(g, dict) and isinstance(providers, dict):
+        g = providers.get('gemini')
+    if isinstance(g, dict) and not g.get('measureError') and not g.get('error'):
+        g_at = epoch(g.get('measuredAt'))
+        groups = g.get('groups')
+        if g_at is not None and isinstance(groups, list):
+            matches = [
+                item['windows'] for item in groups
+                if isinstance(item, dict) and item.get('name') == 'Gemini Models'
+                and isinstance(item.get('windows'), dict)
+            ]
+            if len(matches) == 1:
+                w = matches[0]
+                short = team_window(w, '5h')
+                week = team_window(w, 'weekly')
+                if week is None:
+                    week = team_window(w, '7d')
+                if short is not None or week is not None:
+                    gemini_row = dict(at=g_at, service='Gemini',
+                                      _hash='models', short=short, week=week)
+                    gemini_row.update(gemini_plan_fields(g.get('plan') or g.get('tier')))
+    return claude_rows, gemini_row, dedup_hashes
 
 
 def cli_quota(result, at):
@@ -1518,35 +1783,55 @@ def local(*, read_cli=False):
     rows = []
     bindings = {}
     if read_cli:
+        team_claude, team_gemini, team_dedup = [], None, set()
         try:
-            claude_rows = current_claude_accounts(HOME, STATE)
-            if claude_rows:
-                try:
-                    claude_rows = service_slots(claude_rows, STATE / 'claude-slots.json')
-                except (OSError, ValueError, TypeError):
-                    pass
-                for row in claude_rows:
-                    h = row.pop('_hash')
-                    idx = len(rows)
-                    rows.append(row)
-                    bindings[idx] = 'claude:' + h
+            team_payload = fetch_teamai_usage()
+            if team_payload is not None:
+                team_claude, team_gemini, team_dedup = parse_teamai_usage(team_payload)
+        except Exception:
+            team_claude, team_gemini, team_dedup = [], None, set()
+
+        claude_rows = list(team_claude)
+        try:
+            standalone_claude = current_claude_accounts(
+                HOME, STATE, skip_hashes=team_dedup, require_identity=bool(team_claude))
+            for row in standalone_claude:
+                if row.get('_hash') not in team_dedup:
+                    claude_rows.append(row)
+                    team_dedup.add(row['_hash'])
         except Exception:
             pass
-        try:
-            gemini_row = current_gemini_oauth(HOME)
-            if gemini_row is not None:
-                gemini_rows = [gemini_row]
-                try:
-                    gemini_rows = service_slots(gemini_rows, STATE / 'gemini-slots.json')
-                except (OSError, ValueError, TypeError):
-                    pass
-                for row in gemini_rows:
-                    h = row.pop('_hash')
-                    idx = len(rows)
-                    rows.append(row)
-                    bindings[idx] = 'gemini:' + h
-        except Exception:
-            pass
+        if claude_rows:
+            try:
+                claude_rows = service_slots(claude_rows, STATE / 'claude-slots.json')
+            except (OSError, ValueError, TypeError):
+                pass
+            for row in claude_rows:
+                h = row.pop('_hash')
+                idx = len(rows)
+                rows.append(row)
+                bindings[idx] = 'claude:' + h
+
+        gemini_rows = []
+        if team_gemini is not None:
+            gemini_rows.append(team_gemini)
+        else:
+            try:
+                gemini_row = current_gemini_oauth(HOME)
+                if gemini_row is not None:
+                    gemini_rows.append(gemini_row)
+            except Exception:
+                pass
+        if gemini_rows:
+            try:
+                gemini_rows = service_slots(gemini_rows, STATE / 'gemini-slots.json')
+            except (OSError, ValueError, TypeError):
+                pass
+            for row in gemini_rows:
+                h = row.pop('_hash')
+                idx = len(rows)
+                rows.append(row)
+                bindings[idx] = 'gemini:' + h
     now = dt.datetime.now()
     sessions = []
     try:

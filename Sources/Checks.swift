@@ -276,6 +276,47 @@ import Foundation
         let dynBoard = Board(snapshot: dynSnap, now: 123, currency: usd, names: loadedDynNames, plans: PlanSettings(), plansReady: true)
         precondition(dynBoard.plan(0) == "Pro" && dynBoard.plan(1) == "AI Pro" && dynBoard.plan(2) == "Pro")
 
+        // Optional TeamAI dynamic N Claude accounts + unregistered standalone Claude + TeamAI Gemini + Codex CLI
+        var mergedRows: [Row?] = []
+        for idx in 0..<6 {
+            mergedRows.append(Row(
+                at: 123,
+                short: Limit(left: 70, reset: 500),
+                week: Limit(left: idx == 1 ? 0 : 80, reset: 10_000),
+                claudeTier: idx == 4 ? "Max" : (idx % 2 == 0 ? "Max5x" : nil), claudePlan: idx % 2 == 0 ? "Max" : "Pro", service: "Claude",
+                generation: "team-\(idx)", code: "T\(idx)A2B3"
+            ))
+        }
+        mergedRows.append(Row(
+            at: 123, short: nil, week: Limit(left: 0, reset: 10_000),
+            claudeTier: "Max", claudePlan: "Max", service: "Claude",
+            generation: "team-6", code: "T6A2B3"
+        ))
+        mergedRows.append(Row(
+            at: 123, short: Limit(left: 90, reset: 600), week: Limit(left: 60, reset: 12_000),
+            claudePlan: "Pro", service: "Claude", sourceLabel: "Claude Code",
+            generation: "solo-7", code: "S7C4D5"
+        ))
+        mergedRows.append(Row(
+            at: 123, short: Limit(left: 85, reset: 700), week: Limit(left: 23, reset: 15_000),
+            service: "Gemini", generation: "gem-models", code: "G7E8F9"
+        ))
+        let mergedSnap = Snapshot(local: Money(at: 123, day: 2.0, month: 20.0), codex: [dynCodex], rows: mergedRows, sessions: allS)
+        precondition(mergedSnap.visibleIndices == Array(0..<10))
+        for i in 0..<8 { precondition(mergedSnap.service(at: i) == "Claude") }
+        precondition(mergedSnap.service(at: 8) == "Gemini" && mergedSnap.service(at: 9) == "Codex")
+        var mergedNames = Names()
+        mergedNames.setAlias("단독계정", for: "solo-7")
+        mergedNames.setAlias("팀제미니", for: "gem-models")
+        try mergedNames.save(directory)
+        let loadedMergedNames = Names.read(directory)
+        precondition(loadedMergedNames.title(7, row: mergedRows[7]) == "단독계정")
+        precondition(loadedMergedNames.title(8, row: mergedRows[8]) == "팀제미니")
+        let mergedBoard = Board(snapshot: mergedSnap, now: 123, currency: usd, names: loadedMergedNames, plans: PlanSettings(), plansReady: true)
+        precondition(mergedBoard.plan(0) == "Max · 5×" && mergedBoard.plan(6) == "Max · 20×"
+                     && mergedBoard.plan(7) == "Pro" && mergedBoard.plan(8) == "미확인" && mergedBoard.plan(9) == "Pro")
+        precondition(QuotaDisplayState.resolve(limit: mergedRows[6]?.week, at: 123, now: 5_000) == .measured(Limit(left: 0, reset: 10_000)))
+
         let emptySnap = Snapshot(local: Money(at: 123, day: nil, month: nil), codex: [], rows: [])
         precondition(emptySnap.visibleIndices.isEmpty)
 

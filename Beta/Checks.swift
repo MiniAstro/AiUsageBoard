@@ -745,6 +745,12 @@ import Foundation
         precondition(SessionFilter.availableCases == [.all, .claude, .codex])
         let gemRec = SessionRecord(id: "gemini:test", provider: .gemini, projectName: "gem-app", model: "Gemini 2.5 Pro", tokens: 1200, cost: 0.15, calls: 2, lastActiveAt: 1000)
         precondition([gemRec].filtered(.gemini, sortedBy: .recent).count == 1 && [gemRec].filtered(.claude, sortedBy: .recent).isEmpty)
+        let betaSnap = Snapshot(
+            local: Money(at: 1000, day: nil, month: nil),
+            codex: [Row(at: 1000, short: Limit(left: 50, reset: 2000), week: nil, service: "Codex", slot: 0, generation: "b0", code: "B1C2D3")],
+            rows: [Row(at: 1000, short: Limit(left: 80, reset: 2000), week: nil, service: "Claude", generation: "c0", code: "C1D2E3")]
+        )
+        precondition(betaSnap.accountRows.count == 1 && betaSnap.service(at: 0) == "Codex")
 
         print("Native fixture checks passed")
     }

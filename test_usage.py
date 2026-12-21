@@ -37,12 +37,16 @@ class TestUsage(unittest.TestCase):
         file.write_text('\n'.join(map(json.dumps, events)))
         return file
 
-    def test_no_external_aggregator_dependency(self):
-        forbidden = 'team' + 'ai'
-        source = Path(u.__file__).read_text(encoding='utf-8').lower()
-        self.assertNotIn(forbidden, source)
-        for removed in ('team', 'dynamic_team', 'team_payload', 'team_rows', 'send_masks', 'masked_slots'):
-            self.assertFalse(hasattr(u, removed))
+    def test_no_legacy_helpers_or_partial_redaction(self):
+        source = Path(u.__file__).read_text(encoding='utf-8')
+        lower = source.lower()
+        for removed in ('team', 'dynamic_team', 'team_payload', 'team_rows', 'send_masks',
+                        'masked_slots', 'aliases'):
+            self.assertFalse(hasattr(u, removed), f'Legacy function must stay removed: {removed}')
+        self.assertNotIn('partial', lower)
+        self.assertNotIn('/users/', lower)
+        self.assertNotIn(str(Path.home()).lower() + '/', lower)
+        self.assertIn("'--redact', 'full'", source)
 
     def test_prices(self):
         a = dict(input_tokens=100, output_tokens=10, cache_read_input_tokens=20,
@@ -192,6 +196,7 @@ class TestUsage(unittest.TestCase):
         self.assertEqual(u.with_current_quota(logs, single), [single])
         self.assertEqual(u.with_current_quota(logs, None), logs)
         with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', self.state), \
+                patch.object(u, 'fetch_teamai_usage', return_value=None), \
                 patch.object(u, 'current_claude_accounts', return_value=[]), \
                 patch.object(u, 'current_gemini_oauth', return_value=None), \
                 patch.object(u, 'current_codex') as cli:
@@ -488,6 +493,7 @@ print(json.dumps(dict(id=read['id'], result=dict(
             account_email='private-owner@example.invalid',
         )
         with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', self.root), \
+                patch.object(u, 'fetch_teamai_usage', return_value=None), \
                 patch.object(u, 'current_codex', return_value=None), \
                 patch.object(u, 'current_gemini_oauth', return_value=None), \
                 patch.object(u, 'fetch_claude_oauth_usage', return_value=api_response) as fetch:
@@ -519,6 +525,7 @@ print(json.dumps(dict(id=read['id'], result=dict(
         (extra_dir / '.credentials.json').write_text(json.dumps(work_cred))
         with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(extra_dir)}), \
                 patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', self.root), \
+                patch.object(u, 'fetch_teamai_usage', return_value=None), \
                 patch.object(u, 'current_codex', return_value=None), \
                 patch.object(u, 'current_gemini_oauth', return_value=None), \
                 patch.object(u, 'fetch_claude_oauth_usage', return_value=api_response) as fetch:
@@ -532,6 +539,7 @@ print(json.dumps(dict(id=read['id'], result=dict(
         cred_payload['claudeAiOauth']['expiresAt'] = int((dt.datetime.now().timestamp() - 60) * 1000)
         (claude_dir / '.credentials.json').write_text(json.dumps(cred_payload))
         with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', self.root), \
+                patch.object(u, 'fetch_teamai_usage', return_value=None), \
                 patch.object(u, 'current_codex', return_value=None), \
                 patch.object(u, 'current_gemini_oauth', return_value=None), \
                 patch.object(u, 'fetch_claude_oauth_usage') as fetch, \
@@ -667,6 +675,7 @@ print(json.dumps(dict(id=read['id'], result=dict(
             plan_fields=u.gemini_plan_fields(dict(id='standard-tier', name='Standard')),
         )
         with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', self.state), \
+                patch.object(u, 'fetch_teamai_usage', return_value=None), \
                 patch.object(u, 'current_claude_accounts', return_value=[]), \
                 patch.object(u, 'current_codex', return_value=None), \
                 patch.object(u, 'fetch_gemini_oauth_quota', return_value=fetched_mock) as fetch_g:
@@ -892,6 +901,580 @@ print(json.dumps(dict(id=read['id'], result=dict(
         self.assertEqual(claude_s['tokens'], 2000)
         self.assertEqual(claude_s['calls'], 2)
         self.assertEqual(claude_s['model'], 'Opus 5.5')
+
+    def _make_teamai_payload(self, count, *, include_gemini=True, include_codex=True, gemini_error=False):
+        accounts = []
+        for i in range(count):
+            au = f'acct-uuid-{i:04d}-1111-2222-333344445555'
+            ou = f'org-uuid-{i:04d}-aaaa-bbbb-ccccddddeeee'
+            windows = {
+                '7d': dict(usage=1 if i == count - 1 else round(0.1 * ((i % 5) + 1), 2),
+                           resetsAt='2026-12-27T20:00:00.5Z'),
+            }
+            if i != count - 1:
+                windows['5h'] = dict(usage=0.25, resetsAt='2026-12-22T05:00:00.12345Z')
+            accounts.append(dict(
+                id=f'{au}:{ou}',
+                label=f'account #{i + 1}',
+                email=f'leaked-user-{i}@example.invalid',
+                enabled=True,
+                plan='default_claude_max_20x' if i == count - 1 else ('default_claude_max_5x' if i % 2 == 0 else 'default_claude_pro'),
+                measuredAt='2026-12-21T16:00:00.500Z',
+                windows=windows,
+                error=None,
+                measureError=None,
+            ))
+        providers = dict(claude=dict(accounts=accounts))
+        if include_codex:
+            providers['codex'] = dict(accounts=[dict(
+                id='codex-teamai-must-ignore',
+                label='account #1',
+                enabled=True,
+                plan='pro',
+                measuredAt='2026-12-21T16:00:00.500Z',
+                windows=dict(primary=dict(usage=0.5, resetsAt='2026-12-27T00:00:00Z')),
+            )])
+        payload = dict(source='live', generatedAt='2026-12-21T16:00:01Z', providers=providers)
+        if include_gemini:
+            payload['gemini'] = dict(
+                measuredAt='2026-12-21T16:00:00.250Z',
+                measureError='failed' if gemini_error else None,
+                groups=[
+                    dict(name='Gemini Models', windows=dict(
+                        **{'5h': dict(usage=0.15, resetsAt='2026-12-21T20:00:00.5Z')},
+                        weekly=dict(usage=0.77, resetsAt='2026-12-27T05:00:00.12Z'),
+                    )),
+                    dict(name='Claude and GPT models', windows=dict(
+                        **{'5h': dict(usage=0.99, resetsAt='2026-12-21T20:00:00Z')},
+                        weekly=dict(usage=0.99, resetsAt='2026-12-27T05:00:00Z'),
+                    )),
+                ],
+            )
+        return payload
+
+    def test_teamai_absent_standalone_only(self):
+        empty_bin = self.root / 'empty-bin'
+        empty_bin.mkdir()
+        future_ms = int((dt.datetime.now().timestamp() + 3600) * 1000)
+        claude_dir = self.root / '.claude'
+        claude_dir.mkdir()
+        (claude_dir / '.credentials.json').write_text(json.dumps(dict(claudeAiOauth=dict(
+            accessToken='sk-ant-solo-only',
+            expiresAt=future_ms,
+            subscriptionType='pro',
+            rateLimitTier='default_claude_pro',
+            accountUuid='solo-au-1',
+            organizationUuid='solo-ou-1',
+        ))))
+        gem_dir = self.root / '.gemini'
+        gem_dir.mkdir()
+        (gem_dir / 'oauth_creds.json').write_text(json.dumps(dict(
+            access_token='ya29.solo-gemini-token',
+            id_token=_make_jwt(dict(sub='solo-gem-sub')),
+            expiry_date=future_ms,
+        )))
+        claude_resp = dict(five_hour=dict(utilization=20.0, resets_at='2026-12-22T05:00:00Z'))
+        gem_resp = dict(
+            payload=dict(buckets=[dict(modelId='gemini-2.5-pro', remainingFraction=0.75, resetTime='2026-12-22T05:00:00Z')]),
+            project_hash=None,
+            plan_fields=dict(geminiPlan='AI Pro'),
+        )
+        codex_row = u.cli_quota(dict(accountId='solo-codex', rateLimits=dict(
+            limitId='codex', planType='pro',
+            secondary=dict(windowDurationMins=10080, usedPercent=100, resetsAt=1900000000),
+        )), 1000.0)
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', self.state), \
+                patch.dict(os.environ, {'PATH': str(empty_bin)}, clear=False), \
+                patch.object(u, 'find_teamai', return_value=None), \
+                patch.object(u, 'fetch_claude_oauth_usage', return_value=claude_resp), \
+                patch.object(u, 'fetch_gemini_oauth_quota', return_value=gem_resp), \
+                patch.object(u, 'current_codex', return_value=codex_row):
+            summary = u.local(read_cli=True)
+        self.assertEqual([r['service'] for r in summary['rows']], ['Claude', 'Gemini'])
+        self.assertEqual(summary['rows'][0]['sourceLabel'], 'Claude Code')
+        self.assertEqual(summary['rows'][1]['sourceLabel'], 'Gemini CLI')
+        self.assertEqual(len(summary['codex']), 1)
+        self.assertEqual(summary['codex'][0]['week']['left'], 0)
+        self.assertNotIn(None, summary['rows'])
+
+    def test_teamai_dynamic_accounts_and_gemini_privacy(self):
+        for n in (2, 5, 9):
+            with self.subTest(account_count=n):
+                sub_state = self.root / f'state-{n}'
+                payload = self._make_teamai_payload(n, include_gemini=True, include_codex=True)
+                # Pre-populate display-codes.json to verify existing 6-char codes and generations are preserved
+                first_id = payload['providers']['claude']['accounts'][0]['id']
+                existing_reg = {
+                    'claude:' + u.digest(first_id): dict(code='K9M2P4', generation='a' * 32),
+                    'gemini:models': dict(code='G7H8J9', generation='b' * 32),
+                }
+                u.atomic(sub_state / 'display-codes.json', existing_reg)
+                with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', sub_state), \
+                        patch.object(u, 'fetch_teamai_usage', return_value=payload), \
+                        patch.object(u, 'current_claude_accounts', return_value=[]), \
+                        patch.object(u, 'current_gemini_oauth') as gem_oauth, \
+                        patch.object(u, 'current_codex', return_value=None):
+                    summary = u.local(read_cli=True)
+                    gem_oauth.assert_not_called()
+                serialized = json.dumps(summary)
+                for forbidden in ('leaked-user', '@example.invalid', 'acct-uuid-', 'org-uuid-', 'codex-teamai', '_hash'):
+                    self.assertNotIn(forbidden, serialized)
+                claude_rows = [r for r in summary['rows'] if r['service'] == 'Claude']
+                gemini_rows = [r for r in summary['rows'] if r['service'] == 'Gemini']
+                self.assertEqual(len(claude_rows), n)
+                self.assertEqual(len(gemini_rows), 1)
+                self.assertEqual(summary['codex'], [])
+                self.assertEqual(claude_rows[0]['code'], 'K9M2P4')
+                self.assertEqual(claude_rows[0]['generation'], 'a' * 32)
+                self.assertEqual(claude_rows[0]['claudeTier'], 'Max5x')
+                self.assertEqual(claude_rows[-1]['claudeTier'], 'Max')
+                self.assertEqual(claude_rows[-1]['week']['left'], 0)
+                self.assertAlmostEqual(claude_rows[-1]['week']['reset'], u.epoch('2026-12-27T20:00:00.5Z'), places=6)
+                self.assertIsNone(claude_rows[-1]['short'])
+                self.assertEqual(gemini_rows[0]['code'], 'G7H8J9')
+                self.assertEqual(gemini_rows[0]['generation'], 'b' * 32)
+                self.assertAlmostEqual(gemini_rows[0]['short']['left'], 85.0)
+                self.assertAlmostEqual(gemini_rows[0]['week']['left'], 23.0)
+
+    def test_teamai_standalone_merge_and_dedup(self):
+        payload = self._make_teamai_payload(2, include_gemini=True)
+        dup_au, dup_ou = payload['providers']['claude']['accounts'][0]['id'].split(':', 1)
+        future_ms = int((dt.datetime.now().timestamp() + 3600) * 1000)
+
+        # Primary ~/.claude matches TeamAI account #1 -> must be deduplicated without calling Anthropic API
+        claude_dir = self.root / '.claude'
+        claude_dir.mkdir()
+        (claude_dir / '.credentials.json').write_text(json.dumps(dict(claudeAiOauth=dict(
+            accessToken='sk-ant-dup-token',
+            expiresAt=future_ms,
+            subscriptionType='max',
+            rateLimitTier='default_claude_max_5x',
+            accountUuid=dup_au,
+            organizationUuid=dup_ou,
+        ))))
+
+        # Secondary CLAUDE_CONFIG_DIR is an unregistered distinct account -> must be fetched and appended
+        extra_dir = self.root / 'claude-unregistered'
+        extra_dir.mkdir()
+        (extra_dir / '.credentials.json').write_text(json.dumps(dict(claudeAiOauth=dict(
+            accessToken='sk-ant-extra-unique-token',
+            expiresAt=future_ms,
+            subscriptionType='pro',
+            rateLimitTier='default_claude_pro',
+            accountUuid='unregistered-au-9999',
+            organizationUuid='unregistered-ou-9999',
+        ))))
+
+        # Standalone Gemini CLI also exists -> deduplicated when TeamAI Gemini exists
+        gem_dir = self.root / '.gemini'
+        gem_dir.mkdir()
+        (gem_dir / 'oauth_creds.json').write_text(json.dumps(dict(
+            access_token='ya29.dup-gemini-token',
+            id_token=_make_jwt(dict(sub='gem-sub-dup')),
+            expiry_date=future_ms,
+        )))
+
+        oauth_resp = dict(
+            five_hour=dict(utilization=10.0, resets_at='2026-12-22T05:00:00Z'),
+            seven_day=dict(utilization=30.0, resets_at='2026-12-28T00:00:00Z'),
+        )
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(extra_dir)}), \
+                patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', self.state), \
+                patch.object(u, 'fetch_teamai_usage', return_value=payload), \
+                patch.object(u, 'fetch_claude_oauth_usage', return_value=oauth_resp) as fetch_c, \
+                patch.object(u, 'fetch_gemini_oauth_quota') as fetch_g, \
+                patch.object(u, 'current_codex', return_value=None):
+            summary = u.local(read_cli=True)
+            fetch_c.assert_called_once_with('sk-ant-extra-unique-token')
+            fetch_g.assert_not_called()
+
+        claude_rows = [r for r in summary['rows'] if r['service'] == 'Claude']
+        gemini_rows = [r for r in summary['rows'] if r['service'] == 'Gemini']
+        self.assertEqual(len(claude_rows), 3)
+        self.assertEqual(len(gemini_rows), 1)
+        solo_rows = [r for r in claude_rows if r.get('sourceLabel') == 'Claude Code']
+        self.assertEqual(len(solo_rows), 1)
+        self.assertEqual(solo_rows[0]['claudePlan'], 'Pro')
+        self.assertEqual(solo_rows[0]['short']['left'], 90.0)
+
+        # Partial identity (au-only, ou-only) and identity-less local token are also deduplicated against TeamAI
+        for case_oauth in (
+            dict(accessToken='tok-au', expiresAt=future_ms, accountUuid=dup_au),
+            dict(accessToken='tok-ou', expiresAt=future_ms, organizationUuid=dup_ou),
+            dict(accessToken='tok-anon', expiresAt=future_ms),
+        ):
+            (claude_dir / '.credentials.json').write_text(json.dumps(dict(claudeAiOauth=case_oauth)))
+            with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': ''}), \
+                    patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', self.state), \
+                    patch.object(u, 'fetch_teamai_usage', return_value=payload), \
+                    patch.object(u, 'fetch_claude_oauth_usage', return_value=oauth_resp) as fetch_c, \
+                    patch.object(u, 'current_codex', return_value=None):
+                deduped = u.local(read_cli=True)
+                fetch_c.assert_not_called()
+            self.assertEqual(len([r for r in deduped['rows'] if r['service'] == 'Claude']), 2)
+
+        # When TeamAI Gemini has measureError (or is absent), standalone Gemini CLI OAuth takes over
+        gem_err_payload = self._make_teamai_payload(2, include_gemini=True, gemini_error=True)
+        gem_oauth_resp = dict(
+            payload=dict(buckets=[dict(modelId='gemini-2.5-flash', remainingFraction=0.6, resetTime='2026-12-22T05:00:00Z')]),
+            project_hash=None,
+            plan_fields=dict(geminiPlan='AI Pro'),
+        )
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', self.state), \
+                patch.object(u, 'fetch_teamai_usage', return_value=gem_err_payload), \
+                patch.object(u, 'fetch_claude_oauth_usage', return_value=None), \
+                patch.object(u, 'fetch_gemini_oauth_quota', return_value=gem_oauth_resp) as fetch_g, \
+                patch.object(u, 'current_codex', return_value=None):
+            fallback_gem = u.local(read_cli=True)
+            fetch_g.assert_called_once_with('ya29.dup-gemini-token')
+        gemini_rows = [r for r in fallback_gem['rows'] if r['service'] == 'Gemini']
+        self.assertEqual(len(gemini_rows), 1)
+        self.assertEqual(gemini_rows[0]['sourceLabel'], 'Gemini CLI')
+        self.assertEqual(gemini_rows[0]['geminiPlan'], 'AI Pro')
+
+    def test_teamai_discovery_security_and_failure_fallbacks(self):
+        import sys
+        # 1. Symlink to valid 0o755 executable in mise node bin is accepted
+        mise_bin = self.root / '.local/share/mise/installs/node/v24/bin'
+        mise_bin.mkdir(parents=True)
+        real_cli = self.root / 'teamai_real.py'
+        real_cli.write_text('#!' + sys.executable + ' -I\n' + r'''
+import json, os, sys, time
+assert sys.argv[1:] == ['usage', '--json', '--redact', 'full']
+mode = os.environ.get('TEAMAI_TEST_MODE', 'ok')
+if mode == 'fail':
+    sys.exit(1)
+if mode == 'hang':
+    time.sleep(2)
+if mode == 'badjson':
+    print('{not-json')
+    sys.exit(0)
+print(json.dumps({'providers': {'claude': {'accounts': []}}}))
+''')
+        real_cli.chmod(0o755)
+        link = mise_bin / 'teamai'
+        link.symlink_to(real_cli)
+
+        env = dict(PATH=f'relative/bin:{mise_bin}')
+        self.assertEqual(u.find_teamai(env), str(link))
+
+        # World-writable target rejected
+        real_cli.chmod(0o777)
+        self.assertIsNone(u.find_teamai(env))
+        real_cli.chmod(0o755)
+
+        # Broken symlink rejected
+        broken_dir = self.root / 'broken-bin'
+        broken_dir.mkdir()
+        (broken_dir / 'teamai').symlink_to(self.root / 'nonexistent-target')
+        self.assertIsNone(u.find_teamai(dict(PATH=str(broken_dir))))
+
+        # 2. Execution success, failure, invalid JSON, timeout
+        with patch.object(u, 'HOME', self.root):
+            with patch.dict(os.environ, {'TEAMAI_TEST_MODE': 'ok', 'PATH': str(mise_bin)}):
+                self.assertEqual(u.fetch_teamai_usage(timeout=3), {'providers': {'claude': {'accounts': []}}})
+            for mode in ('fail', 'badjson'):
+                with patch.dict(os.environ, {'TEAMAI_TEST_MODE': mode, 'PATH': str(mise_bin)}):
+                    self.assertIsNone(u.fetch_teamai_usage(timeout=3))
+            with patch.dict(os.environ, {'TEAMAI_TEST_MODE': 'hang', 'PATH': str(mise_bin)}):
+                self.assertIsNone(u.fetch_teamai_usage(timeout=0.2))
+
+        # 3. Failure/timeout falls back cleanly to standalone Claude Code account
+        future_ms = int((dt.datetime.now().timestamp() + 3600) * 1000)
+        claude_dir = self.root / '.claude'
+        claude_dir.mkdir()
+        (claude_dir / '.credentials.json').write_text(json.dumps(dict(claudeAiOauth=dict(
+            accessToken='sk-ant-fallback-token',
+            expiresAt=future_ms,
+            subscriptionType='pro',
+            accountUuid='fb-au',
+            organizationUuid='fb-ou',
+        ))))
+        oauth_resp = dict(five_hour=dict(utilization=15.0, resets_at='2026-12-22T05:00:00Z'))
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', self.state), \
+                patch.dict(os.environ, {'TEAMAI_TEST_MODE': 'fail', 'PATH': str(mise_bin)}), \
+                patch.object(u, 'fetch_claude_oauth_usage', return_value=oauth_resp), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            summary = u.local(read_cli=True)
+        self.assertEqual(len(summary['rows']), 1)
+        self.assertEqual(summary['rows'][0]['sourceLabel'], 'Claude Code')
+        self.assertEqual(summary['rows'][0]['short']['left'], 85.0)
+
+    def test_claude_json_oauth_account_fallback_and_profile_isolation(self):
+        future_ms = int((dt.datetime.now().timestamp() + 3600) * 1000)
+        payload = self._make_teamai_payload(2, include_gemini=False)
+        team_au, team_ou = payload['providers']['claude']['accounts'][0]['id'].split(':', 1)
+        oauth_resp = dict(
+            five_hour=dict(utilization=20.0, resets_at='2026-12-22T05:00:00Z'),
+            seven_day=dict(utilization=40.0, resets_at='2026-12-28T00:00:00Z'),
+        )
+
+        # 1. Standard macOS Keychain stores token only; ~/.claude.json oauthAccount supplies accountUuid/organizationUuid.
+        keychain_token_only = json.dumps(dict(claudeAiOauth=dict(
+            accessToken='sk-ant-kc-unregistered',
+            expiresAt=future_ms,
+            subscriptionType='pro',
+            rateLimitTier='default_claude_pro',
+        ))).encode('utf-8')
+        (self.root / '.claude.json').write_text(json.dumps(dict(oauthAccount=dict(
+            accountUuid='solo-macos-au-1111',
+            organizationUuid='solo-macos-ou-2222',
+            emailAddress='secret-macos-user@example.invalid',
+            displayName='Secret Person',
+        ))))
+
+        def fake_security(cmd, **kwargs):
+            if '-s' in cmd and cmd[cmd.index('-s') + 1] == 'Claude Code-credentials':
+                if '-w' in cmd:
+                    return SimpleNamespace(returncode=0, stdout=keychain_token_only)
+                return SimpleNamespace(returncode=0, stdout=b'')
+            return SimpleNamespace(returncode=44, stdout=b'')
+
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u.sys, 'platform', 'darwin'), \
+                patch.object(u.subprocess, 'run', side_effect=fake_security), \
+                patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', self.state), \
+                patch.object(u, 'fetch_teamai_usage', return_value=payload), \
+                patch.object(u, 'fetch_claude_oauth_usage', return_value=oauth_resp) as fetch_c, \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            summary = u.local(read_cli=True)
+            fetch_c.assert_called_once_with('sk-ant-kc-unregistered')
+        serialized = json.dumps(summary)
+        for forbidden in ('secret-macos-user', 'Secret Person', 'solo-macos-au', 'solo-macos-ou', 'sk-ant-kc'):
+            self.assertNotIn(forbidden, serialized)
+        self.assertEqual(len(summary['rows']), 3)
+        solo = [r for r in summary['rows'] if r.get('sourceLabel') == 'Claude Code']
+        self.assertEqual(len(solo), 1)
+        self.assertEqual(solo[0]['short']['left'], 80.0)
+
+        # 2. When ~/.claude.json oauthAccount matches a TeamAI account, Keychain token-only credential is deduplicated.
+        (self.root / '.claude.json').write_text(json.dumps(dict(oauthAccount=dict(
+            accountUuid=team_au,
+            organizationUuid=team_ou,
+            emailAddress='secret-dup@example.invalid',
+        ))))
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u.sys, 'platform', 'darwin'), \
+                patch.object(u.subprocess, 'run', side_effect=fake_security), \
+                patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', self.state), \
+                patch.object(u, 'fetch_teamai_usage', return_value=payload), \
+                patch.object(u, 'fetch_claude_oauth_usage', return_value=oauth_resp) as fetch_c, \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            deduped = u.local(read_cli=True)
+            fetch_c.assert_not_called()
+        self.assertEqual(len(deduped['rows']), 2)
+
+        # 3. Custom CLAUDE_CONFIG_DIR uses ONLY its own .claude.json and never borrows ~/.claude.json.
+        extra_dir = self.root / 'claude-custom-profile'
+        extra_dir.mkdir()
+        (extra_dir / '.credentials.json').write_text(json.dumps(dict(claudeAiOauth=dict(
+            accessToken='sk-ant-custom-no-ids',
+            expiresAt=future_ms,
+            subscriptionType='pro',
+        ))))
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(extra_dir)}), \
+                patch.object(u.subprocess, 'run', side_effect=OSError):
+            found = u.read_all_claude_oauth_credentials(home=self.root, state_dir=self.state)
+        self.assertEqual(len(found), 1)
+        self.assertFalse(found[0]['has_identity'])
+        self.assertEqual(found[0]['hash'], u.digest('claude-oauth:local'))
+
+        (extra_dir / '.claude.json').write_text(json.dumps(dict(oauthAccount=dict(
+            accountUuid='custom-dir-au',
+            organizationUuid='custom-dir-ou',
+            emailAddress='custom-secret@example.invalid',
+        ))))
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(extra_dir)}), \
+                patch.object(u.subprocess, 'run', side_effect=OSError):
+            found_with_cfg = u.read_all_claude_oauth_credentials(home=self.root, state_dir=self.state)
+        self.assertEqual(len(found_with_cfg), 1)
+        self.assertTrue(found_with_cfg[0]['has_identity'])
+        self.assertEqual(found_with_cfg[0]['hash'], u.digest('custom-dir-au:custom-dir-ou'))
+
+        # 4. Symlinked ~/.claude.json is rejected.
+        real_cfg = self.root / 'real_claude.json'
+        real_cfg.write_text(json.dumps(dict(oauthAccount=dict(accountUuid='sym-au', organizationUuid='sym-ou'))))
+        (self.root / '.claude.json').unlink()
+        (self.root / '.claude.json').symlink_to(real_cfg)
+        self.assertIsNone(u._read_claude_account_ids(self.root / '.claude.json'))
+
+        # 5. CLAUDE_CONFIG_DIR Keychain fallback works when .credentials.json is absent OR corrupt,
+        #    and pairs with $CLAUDE_CONFIG_DIR/.claude.json oauthAccount (never ~/.claude.json).
+        kc_dir = self.root / 'claude-kc-profile'
+        kc_dir.mkdir()
+        (kc_dir / '.claude.json').write_text(json.dumps(dict(oauthAccount=dict(
+            accountUuid='kc-custom-au',
+            organizationUuid='kc-custom-ou',
+            emailAddress='kc-custom-secret@example.invalid',
+        ))))
+        kc_service = 'Claude Code-credentials-' + u.hashlib.sha256(str(kc_dir.resolve()).encode()).hexdigest()[:8]
+        kc_secret = json.dumps(dict(claudeAiOauth=dict(
+            accessToken='sk-ant-kc-custom-dir-token',
+            expiresAt=future_ms,
+            subscriptionType='max',
+            rateLimitTier='default_claude_max_20x',
+        ))).encode('utf-8')
+
+        def fake_custom_kc(cmd, **kwargs):
+            if '-s' in cmd and cmd[cmd.index('-s') + 1] == kc_service:
+                if '-w' in cmd:
+                    return SimpleNamespace(returncode=0, stdout=kc_secret)
+                return SimpleNamespace(returncode=0, stdout=b'')
+            return SimpleNamespace(returncode=44, stdout=b'')
+
+        for cred_content in (None, '{corrupt-json'):
+            cred_file = kc_dir / '.credentials.json'
+            if cred_content is None:
+                cred_file.unlink(missing_ok=True)
+            else:
+                cred_file.write_text(cred_content)
+            with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(kc_dir)}), \
+                    patch.object(u.sys, 'platform', 'darwin'), \
+                    patch.object(u.subprocess, 'run', side_effect=fake_custom_kc):
+                kc_found = u.read_all_claude_oauth_credentials(home=self.root, state_dir=self.state)
+            self.assertEqual(len(kc_found), 1)
+            self.assertEqual(kc_found[0]['token'], 'sk-ant-kc-custom-dir-token')
+            self.assertTrue(kc_found[0]['has_identity'])
+            self.assertEqual(kc_found[0]['hash'], u.digest('kc-custom-au:kc-custom-ou'))
+            self.assertEqual(kc_found[0]['plan_fields'], dict(claudeTier='Max', claudePlan='Max'))
+
+    def test_teamai_missing_measured_at_and_single_uuid_dedup(self):
+        future_ms = int((dt.datetime.now().timestamp() + 3600) * 1000)
+        # 1. Missing/invalid measuredAt on TeamAI Claude & Gemini rows are skipped so standalone OAuth can take over.
+        bad_payload = dict(
+            providers=dict(claude=dict(accounts=[
+                dict(id='bad-au:bad-ou', enabled=True, measuredAt=None,
+                     windows={'5h': dict(usage=0.2, resetsAt='2026-12-22T05:00:00Z')}),
+                dict(id='bad-au-2:bad-ou-2', enabled=True, measuredAt='not-a-timestamp',
+                     windows={'5h': dict(usage=0.3, resetsAt='2026-12-22T05:00:00Z')}),
+            ])),
+            gemini=dict(
+                measuredAt=None,
+                measureError=None,
+                groups=[dict(name='Gemini Models', windows={'5h': dict(usage=0.1, resetsAt='2026-12-22T05:00:00Z')})],
+            ),
+        )
+        c_rows, g_row, dedup = u.parse_teamai_usage(bad_payload)
+        self.assertEqual(c_rows, [])
+        self.assertIsNone(g_row)
+        self.assertEqual(dedup, set())
+
+        claude_dir = self.root / '.claude'
+        claude_dir.mkdir()
+        (claude_dir / '.credentials.json').write_text(json.dumps(dict(claudeAiOauth=dict(
+            accessToken='sk-ant-fallback-bad-ts',
+            expiresAt=future_ms,
+            accountUuid='bad-au',
+            organizationUuid='bad-ou',
+        ))))
+        gem_dir = self.root / '.gemini'
+        gem_dir.mkdir()
+        (gem_dir / 'oauth_creds.json').write_text(json.dumps(dict(
+            access_token='ya29.fallback-gem-bad-ts',
+            id_token=_make_jwt(dict(sub='gem-sub-fb')),
+            expiry_date=future_ms,
+        )))
+        claude_resp = dict(five_hour=dict(utilization=10.0, resets_at='2026-12-22T05:00:00Z'))
+        gem_resp = dict(
+            payload=dict(buckets=[dict(modelId='gemini-2.5-pro', remainingFraction=0.9, resetTime='2026-12-22T05:00:00Z')]),
+            project_hash=None,
+            plan_fields=dict(geminiPlan='AI Pro'),
+        )
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', self.state), \
+                patch.object(u, 'fetch_teamai_usage', return_value=bad_payload), \
+                patch.object(u, 'fetch_claude_oauth_usage', return_value=claude_resp) as fetch_c, \
+                patch.object(u, 'fetch_gemini_oauth_quota', return_value=gem_resp) as fetch_g, \
+                patch.object(u, 'current_codex', return_value=None):
+            summary = u.local(read_cli=True)
+            fetch_c.assert_called_once_with('sk-ant-fallback-bad-ts')
+            fetch_g.assert_called_once_with('ya29.fallback-gem-bad-ts')
+        self.assertEqual([(r['service'], r.get('sourceLabel')) for r in summary['rows']],
+                         [('Claude', 'Claude Code'), ('Gemini', 'Gemini CLI')])
+
+        # 2. Single-UUID TeamAI Claude id (no ':') deduplicates against standalone au-only credentials.
+        single_uuid = 'single-acct-uuid-1234-5678'
+        single_payload = dict(providers=dict(claude=dict(accounts=[dict(
+            id=single_uuid, enabled=True, measuredAt='2026-12-21T16:00:00Z',
+            windows={'5h': dict(usage=0.2, resetsAt='2026-12-22T05:00:00Z')},
+        )])))
+        _, _, single_dedup = u.parse_teamai_usage(single_payload)
+        self.assertIn(u.digest(single_uuid), single_dedup)
+        self.assertIn(u.digest('claude-oauth:' + single_uuid), single_dedup)
+        (claude_dir / '.credentials.json').write_text(json.dumps(dict(claudeAiOauth=dict(
+            accessToken='sk-ant-au-only-dup',
+            expiresAt=future_ms,
+            accountUuid=single_uuid,
+        ))))
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', self.state), \
+                patch.object(u, 'fetch_teamai_usage', return_value=single_payload), \
+                patch.object(u, 'fetch_claude_oauth_usage') as fetch_c, \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            deduped = u.local(read_cli=True)
+            fetch_c.assert_not_called()
+        self.assertEqual(len(deduped['rows']), 1)
+
+    def test_find_teamai_world_writable_dir_and_timeout_killpg(self):
+        import signal
+        import sys
+        import time as _time
+
+        # 1. World-writable candidate directory (0o777) containing a 0o755 executable must be rejected.
+        ww_dir = self.root / 'world-writable-bin'
+        ww_dir.mkdir()
+        ww_exe = ww_dir / 'teamai'
+        ww_exe.write_text('#!/bin/sh\necho "{}"\n')
+        ww_exe.chmod(0o755)
+        ww_dir.chmod(0o777)
+        try:
+            self.assertIsNone(u.find_teamai(dict(PATH=str(ww_dir))))
+            # Symlink from safe dir into world-writable target parent must also be rejected.
+            safe_dir = self.root / 'safe-bin'
+            safe_dir.mkdir(mode=0o755)
+            (safe_dir / 'teamai').symlink_to(ww_exe)
+            self.assertIsNone(u.find_teamai(dict(PATH=str(safe_dir))))
+        finally:
+            ww_dir.chmod(0o755)
+
+        # 2. Timeout kills entire process group (wrapper + spawned child) via os.killpg(SIGKILL).
+        pg_dir = self.root / 'pg-bin'
+        pg_dir.mkdir(mode=0o755)
+        pid_file = self.root / 'child.pid'
+        wrapper = pg_dir / 'teamai'
+        wrapper.write_text('#!' + sys.executable + ' -I\n' + r'''
+import os, subprocess, sys, time
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+with open(os.environ['CHILD_PID_FILE'], 'w') as f:
+    f.write(str(child.pid))
+time.sleep(30)
+''')
+        wrapper.chmod(0o755)
+
+        with patch.object(u, 'HOME', self.root), \
+                patch.dict(os.environ, {'PATH': str(pg_dir), 'CHILD_PID_FILE': str(pid_file)}), \
+                patch.object(u.os, 'killpg', wraps=os.killpg) as mock_killpg:
+            self.assertIsNone(u.fetch_teamai_usage(timeout=0.35))
+            self.assertGreaterEqual(mock_killpg.call_count, 1)
+            self.assertEqual(mock_killpg.call_args[0][1], signal.SIGKILL)
+
+        if pid_file.exists():
+            child_pid = int(pid_file.read_text().strip())
+            # Give the OS a brief moment to finish reaping the killed process group.
+            alive = True
+            for _ in range(20):
+                try:
+                    os.kill(child_pid, 0)
+                    _time.sleep(0.05)
+                except ProcessLookupError:
+                    alive = False
+                    break
+            self.assertFalse(alive, f'Child process {child_pid} survived timeout killpg')
 
 
 if __name__ == '__main__':

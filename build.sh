@@ -16,13 +16,13 @@ identity="${SIGN_IDENTITY:--}"
 if [[ "$app_name" == "AiUsageBoard" ]]; then
   default_bundle_id="me.riyenas.AiUsageBoard"
   default_display_name="AiUsageBoard"
-  default_version="1.1.0"
-  default_build="2"
+  default_version="1.2.0"
+  default_build="3"
 else
   default_bundle_id="local.personal.UsageBoard"
   default_display_name="AI 사용량"
-  default_version="1.1.0"
-  default_build="2"
+  default_version="1.2.0"
+  default_build="3"
 fi
 
 bundle_id="${BUNDLE_ID:-$default_bundle_id}"

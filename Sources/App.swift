@@ -389,7 +389,7 @@ struct Panel: View {
                                     Text("계정 미확인은 계정을 구별할 수 없는 최신 Codex 한도입니다.")
                                     #else
                                     Text("Claude Code · Codex · Gemini CLI 로컬 지원 기록 집계").bold()
-                                    Text("Claude Code OAuth, Codex CLI, Gemini CLI 계정 한도를 읽기 전용으로 자동 감지합니다.")
+                                    Text("Claude Code OAuth, Codex CLI, Gemini CLI(및 설치 시 TeamAI) 계정 한도를 읽기 전용으로 자동 감지합니다.")
                                     Text("Codex CLI 행은 한 번의 한도 응답에 포함된 계정만 표시하며, 미설치 시 로컬 세션 기록으로 폴백합니다.")
                                     Text("계정 미확인은 계정을 확인할 수 없는 최신 로컬 한도입니다.")
                                     #endif

@@ -3,6 +3,7 @@ import base64
 from collections import Counter
 from contextlib import contextmanager
 import datetime as dt
+import errno
 try:
     import fcntl
 except ImportError:
@@ -46,6 +47,8 @@ HISTORY_OUTPUT_MAX_POINTS = 48
 SHORT_WINDOW_SECONDS = 18000
 WEEK_WINDOW_SECONDS = 604800
 SALT_BYTES = 32
+SALT_VERSION = 1
+_UNSALTED_LITERAL_KEYS = frozenset({'gemini:models'})
 _SALT_HEX_RE = re.compile(r'^[0-9a-fA-F]{64}$')
 _HISTORY_KEY_RE = re.compile(r'^(claude|gemini|codex):[A-Za-z0-9_-]{1,128}$')
 _ACTIVE_SALT = None
@@ -124,6 +127,31 @@ def _ephemeral_salt():
     return _EPHEMERAL_SALT
 
 
+def _stable_fallback_salt(path=None):
+    """Derive a stable 32-byte in-memory fallback key when hash-salt is unusable.
+
+    Never written to disk; paired strictly with writable=False so display codes
+    and row identities stay steady across refreshes while the issue persists.
+    """
+    parts = ['aiusageboard-fallback-v1', str(os.geteuid()), str(path or '')]
+    for target in (path, path.parent if path is not None else None):
+        if target is None:
+            continue
+        try:
+            st = os.lstat(target)
+            parts.append(f'{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_mode}')
+            break
+        except OSError:
+            continue
+    return hashlib.sha256('|'.join(parts).encode('utf-8')).digest()
+
+
+def _select_fallback_salt(path=None, fallback_salt=None):
+    if isinstance(fallback_salt, (bytes, bytearray)) and len(fallback_salt) == SALT_BYTES:
+        return bytes(fallback_salt)
+    return _stable_fallback_salt(path)
+
+
 def salt_file_path(salt_file=None):
     """Resolve local device salt file path with test/env isolation.
 
@@ -144,82 +172,177 @@ def _read_salt_file(path):
     except FileNotFoundError:
         return 'missing', None
     except OSError:
-        return 'invalid', None
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return 'invalid', None
+        return 'unreadable', None
+    if stat.S_ISLNK(st.st_mode):
+        return 'symlink', None
+    if not stat.S_ISREG(st.st_mode):
+        return 'corrupt', None
 
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
         return 'missing', None
-    except OSError:
-        return 'invalid', None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return 'symlink', None
+        return 'unreadable', None
     try:
         f_st = os.fstat(fd)
         if not stat.S_ISREG(f_st.st_mode):
-            return 'invalid', None
+            return 'corrupt', None
         if f_st.st_uid != os.geteuid():
-            return 'invalid', None
-        if stat.S_IMODE(f_st.st_mode) & 0o077:
-            return 'invalid', None
+            return 'unsafe_owner', None
         if f_st.st_size > 128:
-            return 'invalid', None
+            return 'corrupt', None
         raw = bytearray()
         while len(raw) <= 128:
             chunk = os.read(fd, 129 - len(raw))
             if not chunk:
                 break
             raw.extend(chunk)
-        if len(raw) == 0:
-            return 'empty', None
-        if len(raw) > 128:
-            return 'invalid', None
+        if len(raw) == 0 or len(raw) > 128:
+            return 'corrupt', None
+        try:
+            text = raw.decode('ascii').rstrip('\r\n')
+        except UnicodeDecodeError:
+            return 'corrupt', None
+        if not _SALT_HEX_RE.fullmatch(text):
+            return 'corrupt', None
+        salt_bytes = bytes.fromhex(text)
+        if len(salt_bytes) != SALT_BYTES:
+            return 'corrupt', None
+        if stat.S_IMODE(f_st.st_mode) & 0o077:
+            try:
+                os.fchmod(fd, 0o600)
+                re_st = os.fstat(fd)
+                if stat.S_IMODE(re_st.st_mode) & 0o077:
+                    return 'unsafe_permissions', None
+            except OSError:
+                return 'unsafe_permissions', None
+            return 'permissions_repaired', salt_bytes
+        return 'ok', salt_bytes
     except OSError:
-        return 'invalid', None
+        return 'unreadable', None
     finally:
         try:
             os.close(fd)
         except OSError:
             pass
 
-    try:
-        text = raw.decode('ascii').rstrip('\r\n')
-    except UnicodeDecodeError:
-        return 'invalid', None
-    if not _SALT_HEX_RE.fullmatch(text):
-        return 'invalid', None
-    salt_bytes = bytes.fromhex(text)
-    if len(salt_bytes) != SALT_BYTES:
-        return 'invalid', None
-    return 'ok', salt_bytes
+
+def _is_salted_version(val):
+    return type(val) is int and val >= 1
 
 
-def load_or_create_salt(salt_file=None):
-    """Load or atomically create a 32-byte per-device HMAC salt (0o600, 64-char hex).
+def _is_salt_dependent_key(key):
+    """Return True if key depends on hash-salt (excludes fixed literal keys like gemini:models)."""
+    return isinstance(key, str) and key not in _UNSALTED_LITERAL_KEYS
 
-    Returns (salt_bytes, persistent). When the salt file cannot be safely read or
-    created (invalid override, symlink, unsafe permissions, read-only disk), falls
-    back to an in-memory ephemeral random key with persistent=False so collection
-    succeeds without polluting persistent state files.
+
+def _service_from_key(key):
+    if isinstance(key, str) and ':' in key:
+        prefix = key.split(':', 1)[0]
+        if prefix in ('claude', 'gemini', 'codex'):
+            return prefix
+    return None
+
+
+def _inspect_existing_persistent_data(state_dir=None, history_file=None):
+    """Inspect existing persistent files for salt-dependent data, saltVersion markers, and services."""
+    has_data = False
+    has_salt_marker = False
+    services = set()
+    target_state = STATE if state_dir is None else _valid_abs_path(state_dir)
+    if target_state is not None:
+        for svc, slot_name in (
+            ('claude', 'claude-slots.json'),
+            ('gemini', 'gemini-slots.json'),
+            ('codex', 'codex-slots.json'),
+        ):
+            try:
+                slots, ok = _load_slots_file(target_state / slot_name)
+                if ok and slots:
+                    if any(_is_salt_dependent_key(f'{svc}:{k}') for k in slots):
+                        has_data = True
+                        services.add(svc)
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
+        try:
+            entries = load_registry(target_state / 'display-codes.json')
+            if entries:
+                for key, entry in entries.items():
+                    if not _is_salt_dependent_key(key):
+                        continue
+                    has_data = True
+                    svc = _service_from_key(key)
+                    if svc is not None:
+                        services.add(svc)
+                    if isinstance(entry, dict) and _is_salted_version(entry.get('saltVersion')):
+                        has_salt_marker = True
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+    hist_path = history_file_path(history_file)
+    if hist_path is not None:
+        try:
+            accounts, _, hist_salt_ver = _load_quota_history_with_meta(hist_path)
+            salted_hist_keys = [k for k in accounts if _is_salt_dependent_key(k)]
+            if salted_hist_keys:
+                has_data = True
+                for key in salted_hist_keys:
+                    svc = _service_from_key(key)
+                    if svc is not None:
+                        services.add(svc)
+            if _is_salted_version(hist_salt_ver):
+                has_salt_marker = True
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+    return dict(has_data=has_data, has_salt_marker=has_salt_marker, services=services)
+
+
+def _has_existing_persistent_data(state_dir=None, history_file=None):
+    """Return True if any valid persistent slot, display-code, or quota-history file already exists."""
+    return _inspect_existing_persistent_data(state_dir=state_dir, history_file=history_file)['has_data']
+
+
+def _salt_notice_payload(status, persistent):
+    if status in ('ok', 'created'):
+        return None
+    return dict(code=status, persistent=bool(persistent))
+
+
+def resolve_salt(salt_file=None, *, state_dir=None, history_file=None,
+                 fallback_salt=None, check_existing=False, existing_out=None):
+    """Load, repair, or atomically create a 32-byte per-device HMAC salt (0o600, 64-char hex).
+
+    Returns (salt_bytes, persistent, status). When the salt file cannot be safely read,
+    repaired, or created, falls back to a stable in-memory key with persistent=False so
+    collection succeeds without polluting persistent state files.
     """
     path = salt_file_path(salt_file)
     if path is None:
-        return _ephemeral_salt(), False
+        return _select_fallback_salt(None, fallback_salt), False, 'unreadable'
 
     parent_status, _ = _inspect_safe_parent(path.parent)
     if parent_status == 'unsafe':
-        return _ephemeral_salt(), False
+        return _select_fallback_salt(path, fallback_salt), False, 'symlink'
 
     if parent_status == 'ok':
         status, existing = _read_salt_file(path)
-        if status == 'ok':
-            return existing, True
+        if status in ('ok', 'permissions_repaired'):
+            return existing, True, status
         if status != 'missing':
-            return _ephemeral_salt(), False
+            return _select_fallback_salt(path, fallback_salt), False, status
+
+    existing_info = None
+    if check_existing:
+        existing_info = _inspect_existing_persistent_data(state_dir=state_dir, history_file=history_file)
+        if isinstance(existing_out, dict):
+            existing_out.update(existing_info)
+    had_existing = bool(existing_info and existing_info['has_data'])
 
     if not _validate_safe_parent(path.parent, create=True):
-        return _ephemeral_salt(), False
+        return _select_fallback_salt(path, fallback_salt), False, 'unreadable'
 
     salt_bytes = secrets.token_bytes(SALT_BYTES)
     payload = salt_bytes.hex().encode('ascii')
@@ -236,7 +359,7 @@ def load_or_create_salt(salt_file=None):
             except FileExistsError:
                 continue
         if fd is None or tmp_path is None:
-            return _ephemeral_salt(), False
+            return _select_fallback_salt(path, fallback_salt), False, 'unreadable'
 
         os.fchmod(fd, 0o600)
         view = memoryview(payload)
@@ -253,13 +376,14 @@ def load_or_create_salt(salt_file=None):
         try:
             os.link(tmp_path, path)
         except FileExistsError:
-            status, existing = _read_salt_file(path)
-            if status == 'ok':
-                return existing, True
-            return _ephemeral_salt(), False
-        return salt_bytes, True
+            r_status, existing = _read_salt_file(path)
+            if r_status in ('ok', 'permissions_repaired'):
+                return existing, True, r_status
+            err_status = r_status if r_status != 'missing' else 'unreadable'
+            return _select_fallback_salt(path, fallback_salt), False, err_status
+        return salt_bytes, True, ('recreated' if had_existing else 'created')
     except OSError:
-        return _ephemeral_salt(), False
+        return _select_fallback_salt(path, fallback_salt), False, 'unreadable'
     finally:
         if fd is not None:
             try:
@@ -271,6 +395,12 @@ def load_or_create_salt(salt_file=None):
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+def load_or_create_salt(salt_file=None):
+    """Load or atomically create a 32-byte per-device HMAC salt, returning (salt_bytes, persistent)."""
+    salt_bytes, persistent, _ = resolve_salt(salt_file=salt_file)
+    return salt_bytes, persistent
 
 
 @contextmanager
@@ -390,7 +520,7 @@ def _compact_slots(slots):
     return {k: idx for idx, (k, _) in enumerate(sorted(slots.items(), key=lambda item: item[1]))}
 
 
-def _apply_slot_migration(slots, rows):
+def _apply_slot_migration(slots, rows, migrated_out=None, service_prefix=''):
     changed = False
     needs_compact = False
     for row in rows:
@@ -403,6 +533,8 @@ def _apply_slot_migration(slots, rows):
                 slots.pop(legacy)
                 needs_compact = True
             changed = True
+            if migrated_out is not None:
+                migrated_out.add(service_prefix + key)
     if needs_compact:
         slots = _compact_slots(slots)
     return slots, changed
@@ -423,7 +555,7 @@ def _load_slots_file(path):
     return slots, True
 
 
-def service_slots(rows, path, *, writable=True):
+def service_slots(rows, path, *, writable=True, migrated_out=None, service_prefix=''):
     if not rows:
         return []
     if not writable:
@@ -437,7 +569,8 @@ def service_slots(rows, path, *, writable=True):
         slots, ok = _load_slots_file(path)
         if not ok:
             return list(rows)
-        slots, migrated = _apply_slot_migration(slots, rows)
+        slots, migrated = _apply_slot_migration(
+            slots, rows, migrated_out=migrated_out, service_prefix=service_prefix)
         initial = len(slots)
         indexed = []
         for row in rows:
@@ -2031,7 +2164,7 @@ def with_current_quota(rows, current):
     return [r for r in rows if '_hash' in r and r['_hash'] != current['_hash']] + [current]
 
 
-def codex_slots(rows, path, bindings=None, base=0, legacy_bindings=None, *, writable=True):
+def codex_slots(rows, path, bindings=None, base=0, legacy_bindings=None, *, writable=True, migrated_out=None):
     if not rows:
         return []
     if not writable:
@@ -2057,7 +2190,8 @@ def codex_slots(rows, path, bindings=None, base=0, legacy_bindings=None, *, writ
         if not ok:
             return codex_slots(rows, path, bindings=bindings, base=base,
                                legacy_bindings=legacy_bindings, writable=False)
-        slots, migrated = _apply_slot_migration(slots, rows)
+        slots, migrated = _apply_slot_migration(
+            slots, rows, migrated_out=migrated_out, service_prefix='codex:')
         initial = len(slots)
         planned = []
         for row in rows:
@@ -2117,7 +2251,22 @@ def _read_manual_names(path):
         return set()
 
 
-def _bind_entries_in_memory(entries, bindings, manual, legacy_map=None, migrate=True):
+def _deterministic_code_and_generation(key, used, salt=None):
+    """Derive a stable 6-char display code and 32-hex generation for read-only fallback."""
+    alphabet = string.ascii_uppercase + string.digits
+    key_salt = salt if salt is not None else (_ACTIVE_SALT if _ACTIVE_SALT is not None else _ephemeral_salt())
+    generation = hmac.new(key_salt, ('generation:' + key).encode('utf-8'), hashlib.sha256).hexdigest()[:32]
+    counter = 0
+    while True:
+        raw = hmac.new(key_salt, f'code:{counter}:{key}'.encode('utf-8'), hashlib.sha256).digest()
+        code = ''.join(alphabet[int.from_bytes(raw[i * 2:i * 2 + 2], 'big') % len(alphabet)] for i in range(6))
+        if code not in used and not code.isdigit() and not code.isalpha():
+            return code, generation
+        counter += 1
+
+
+def _bind_entries_in_memory(entries, bindings, manual, legacy_map=None, migrate=True,
+                            deterministic=False, migrated_out=None, mark_salted=False):
     used = {entry['code'] for entry in entries.values()}
     used.update(manual)
     changed = False
@@ -2131,23 +2280,37 @@ def _bind_entries_in_memory(entries, bindings, manual, legacy_map=None, migrate=
                     else:
                         entries.pop(legacy_key)
                     changed = True
+                    if migrated_out is not None:
+                        migrated_out.add(key)
                 elif key not in entries:
                     entries[key] = dict(entries[legacy_key])
-    for key in bindings.values():
+    ordered_keys = sorted(set(bindings.values())) if deterministic else list(bindings.values())
+    for key in ordered_keys:
+        key_mark_salted = mark_salted and _is_salt_dependent_key(key)
         if key in entries and entries[key]['code'] not in manual:
+            if key_mark_salted and not _is_salted_version(entries[key].get('saltVersion')):
+                entries[key] = dict(entries[key], saltVersion=SALT_VERSION)
+                changed = True
             continue
-        while True:
-            code = ''.join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(6))
-            if code not in used and not code.isdigit() and not code.isalpha():
-                break
+        if deterministic:
+            code, det_generation = _deterministic_code_and_generation(key, used)
+            generation = entries[key]['generation'] if key in entries else det_generation
+        else:
+            while True:
+                code = ''.join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(6))
+                if code not in used and not code.isdigit() and not code.isalpha():
+                    break
+            generation = entries[key]['generation'] if key in entries else secrets.token_hex(16)
         used.add(code)
-        generation = entries[key]['generation'] if key in entries else secrets.token_hex(16)
-        entries[key] = dict(code=code, generation=generation)
+        entry = dict(code=code, generation=generation)
+        if key_mark_salted:
+            entry['saltVersion'] = SALT_VERSION
+        entries[key] = entry
         changed = True
     return changed
 
 
-def bind_rows(rows, codex, bindings, path, codex_base=None, legacy_map=None, *, writable=True):
+def bind_rows(rows, codex, bindings, path, codex_base=None, legacy_map=None, *, writable=True, migrated_out=None):
     path = _valid_abs_path(path)
     if path is None:
         return
@@ -2157,7 +2320,9 @@ def bind_rows(rows, codex, bindings, path, codex_base=None, legacy_map=None, *, 
             entries = load_registry(path)
         except (OSError, ValueError, TypeError, KeyError):
             entries = {}
-        _bind_entries_in_memory(entries, bindings, manual, legacy_map=legacy_map, migrate=False)
+        _bind_entries_in_memory(
+            entries, bindings, manual, legacy_map=legacy_map,
+            migrate=False, deterministic=True, mark_salted=False)
     else:
         with _file_lock(path) as acquired:
             if not acquired:
@@ -2165,11 +2330,15 @@ def bind_rows(rows, codex, bindings, path, codex_base=None, legacy_map=None, *, 
                     entries = load_registry(path)
                 except (OSError, ValueError, TypeError, KeyError):
                     entries = {}
-                _bind_entries_in_memory(entries, bindings, manual, legacy_map=legacy_map, migrate=False)
+                _bind_entries_in_memory(
+                    entries, bindings, manual, legacy_map=legacy_map,
+                    migrate=False, deterministic=True, mark_salted=False)
             else:
                 entries = load_registry(path)
                 changed = _bind_entries_in_memory(
-                    entries, bindings, manual, legacy_map=legacy_map, migrate=True)
+                    entries, bindings, manual, legacy_map=legacy_map,
+                    migrate=True, deterministic=False, migrated_out=migrated_out,
+                    mark_salted=True)
                 if changed:
                     atomic(path, entries)
     offset = len(rows) if codex_base is None else codex_base
@@ -2377,11 +2546,15 @@ def _trim_accounts_by_recency(accounts, max_accounts=HISTORY_MAX_ACCOUNTS):
     return dict(ranked[:max_accounts])
 
 
-def _serialize_history_bounded(safe_accounts, max_bytes=MAX_HISTORY_BYTES):
+def _serialize_history_bounded(safe_accounts, max_bytes=MAX_HISTORY_BYTES, salt_version=None):
     """Serialize history within max_bytes, trimming oldest points/accounts gracefully if needed."""
     def encode(accts):
+        doc = dict(version=HISTORY_VERSION)
+        if _is_salted_version(salt_version):
+            doc['saltVersion'] = salt_version
+        doc['accounts'] = accts
         return json.dumps(
-            dict(version=HISTORY_VERSION, accounts=accts),
+            doc,
             allow_nan=False,
             separators=(',', ':'),
         ).encode('utf-8')
@@ -2461,41 +2634,41 @@ def _file_lock(path, timeout=1.5):
 _history_file_lock = _file_lock
 
 
-def load_quota_history(path):
+def _load_quota_history_with_meta(path):
     """Safely load quota history without following symlinks.
 
-    Returns (accounts_dict, writable) where writable=False if path or any ancestor is unsafe.
-    Corrupt JSON or oversized files recover cleanly to empty history.
+    Returns (accounts_dict, writable, salt_version) where writable=False if path or any
+    ancestor is unsafe. Corrupt JSON or oversized files recover cleanly to empty history.
     """
     path = _valid_history_path(path)
     if path is None:
-        return {}, False
+        return {}, False, None
     parent_status, _ = _inspect_history_parent(path.parent)
     if parent_status == 'unsafe':
-        return {}, False
+        return {}, False, None
     if parent_status == 'missing':
-        return {}, True
+        return {}, True, None
 
     try:
         st = os.lstat(path)
     except FileNotFoundError:
-        return {}, True
+        return {}, True, None
     except OSError:
-        return {}, False
+        return {}, False, None
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return {}, False
+        return {}, False, None
 
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
     try:
         fd = os.open(path, flags)
     except OSError:
-        return {}, False
+        return {}, False, None
     try:
         f_st = os.fstat(fd)
         if not stat.S_ISREG(f_st.st_mode):
-            return {}, False
+            return {}, False, None
         if f_st.st_size > MAX_HISTORY_BYTES:
-            return {}, True
+            return {}, True, None
         raw = bytearray()
         while True:
             chunk = os.read(fd, 65536)
@@ -2503,9 +2676,9 @@ def load_quota_history(path):
                 break
             raw.extend(chunk)
             if len(raw) > MAX_HISTORY_BYTES:
-                return {}, True
+                return {}, True, None
     except OSError:
-        return {}, True
+        return {}, True, None
     finally:
         try:
             os.close(fd)
@@ -2515,12 +2688,15 @@ def load_quota_history(path):
     try:
         doc = json.loads(raw.decode('utf-8'))
     except (ValueError, TypeError, UnicodeDecodeError):
-        return {}, True
+        return {}, True, None
     if not isinstance(doc, dict):
-        return {}, True
+        return {}, True, None
     raw_accounts = doc.get('accounts')
     if not isinstance(raw_accounts, dict):
-        return {}, True
+        return {}, True, None
+
+    raw_salt_ver = doc.get('saltVersion')
+    salt_version = raw_salt_ver if _is_salted_version(raw_salt_ver) else None
 
     accounts = {}
     for key, pts in raw_accounts.items():
@@ -2534,10 +2710,20 @@ def load_quota_history(path):
         if cleaned:
             cleaned.sort(key=lambda p: p['at'])
             accounts[key] = cleaned[-HISTORY_MAX_POINTS:]
-    return _trim_accounts_by_recency(accounts, HISTORY_MAX_ACCOUNTS), True
+    return _trim_accounts_by_recency(accounts, HISTORY_MAX_ACCOUNTS), True, salt_version
 
 
-def save_quota_history(path, accounts):
+def load_quota_history(path):
+    """Safely load quota history without following symlinks.
+
+    Returns (accounts_dict, writable) where writable=False if path or any ancestor is unsafe.
+    Corrupt JSON or oversized files recover cleanly to empty history.
+    """
+    accounts, writable, _ = _load_quota_history_with_meta(path)
+    return accounts, writable
+
+
+def save_quota_history(path, accounts, *, salt_version=None):
     """Atomically persist HMAC-hashed local quota history with 0o700 dir and 0o600 file permissions."""
     path = _valid_history_path(path)
     if path is None or not _validate_history_parent(path.parent, create=True):
@@ -2561,7 +2747,7 @@ def save_quota_history(path, accounts):
             safe_accounts[key] = valid_pts[-HISTORY_MAX_POINTS:]
     safe_accounts = _trim_accounts_by_recency(safe_accounts, HISTORY_MAX_ACCOUNTS)
 
-    payload = _serialize_history_bounded(safe_accounts, MAX_HISTORY_BYTES)
+    payload = _serialize_history_bounded(safe_accounts, MAX_HISTORY_BYTES, salt_version=salt_version)
     if payload is None:
         return False
 
@@ -2705,7 +2891,7 @@ def _merge_history_points(existing_pts, legacy_pts):
 
 
 def update_quota_history(rows, codex, bindings, codex_base=None, now_ts=None,
-                         history_file=None, legacy_map=None, *, writable=True):
+                         history_file=None, legacy_map=None, *, writable=True, migrated_out=None):
     """Record current quota snapshots and attach filtered shortHistory/weekHistory."""
     if not writable:
         return
@@ -2731,7 +2917,7 @@ def update_quota_history(rows, codex, bindings, codex_base=None, now_ts=None,
     with _history_file_lock(path) as acquired:
         if not acquired:
             return
-        accounts, file_writable = load_quota_history(path)
+        accounts, file_writable, existing_salt_version = _load_quota_history_with_meta(path)
         pruned_initial = _prune_history(accounts, current_ts)
         changed = pruned_initial != accounts
         accounts = pruned_initial
@@ -2746,6 +2932,8 @@ def update_quota_history(rows, codex, bindings, codex_base=None, now_ts=None,
                     if merged:
                         accounts[key] = merged
                     changed = True
+                    if migrated_out is not None:
+                        migrated_out.add(key)
 
         for key, row in identified:
             at = row.get('at')
@@ -2767,8 +2955,16 @@ def update_quota_history(rows, codex, bindings, codex_base=None, now_ts=None,
                 changed = True
 
         accounts = _trim_accounts_by_recency(_prune_history(accounts, current_ts), HISTORY_MAX_ACCOUNTS)
+        salted_identified = any(_is_salt_dependent_key(key) for key, _row in identified)
+        has_salted_account = any(_is_salt_dependent_key(key) for key in accounts)
+        if salted_identified and has_salted_account:
+            target_salt_version = SALT_VERSION
+            if not _is_salted_version(existing_salt_version):
+                changed = True
+        else:
+            target_salt_version = existing_salt_version
         if file_writable and (changed or (identified and not path.exists())):
-            save_quota_history(path, accounts)
+            save_quota_history(path, accounts, salt_version=target_salt_version)
 
     for key, row in identified:
         pts = accounts.get(key, [])
@@ -2784,11 +2980,20 @@ def update_quota_history(rows, codex, bindings, codex_base=None, now_ts=None,
             row['weekHistory'] = week_hist
 
 
-def local(*, read_cli=False, history_file=None, salt_file=None):
-    salt_bytes, salt_persistent = load_or_create_salt(salt_file=salt_file)
+def local(*, read_cli=False, history_file=None, salt_file=None, fallback_salt=None):
+    existing_salt_info = {}
+    salt_bytes, salt_persistent, salt_status = resolve_salt(
+        salt_file=salt_file,
+        state_dir=STATE,
+        history_file=history_file,
+        fallback_salt=fallback_salt,
+        check_existing=True,
+        existing_out=existing_salt_info,
+    )
     rows = []
     bindings = {}
     legacy_map = {}
+    migrated_keys = set()
     with _use_salt(salt_bytes):
         if read_cli:
             team_claude, team_gemini, team_dedup = [], None, set()
@@ -2812,7 +3017,8 @@ def local(*, read_cli=False, history_file=None, salt_file=None):
             if claude_rows:
                 try:
                     claude_rows = service_slots(
-                        claude_rows, STATE / 'claude-slots.json', writable=salt_persistent)
+                        claude_rows, STATE / 'claude-slots.json',
+                        writable=salt_persistent, migrated_out=migrated_keys, service_prefix='claude:')
                 except (OSError, ValueError, TypeError):
                     pass
                 for row in claude_rows:
@@ -2838,7 +3044,8 @@ def local(*, read_cli=False, history_file=None, salt_file=None):
             if gemini_rows:
                 try:
                     gemini_rows = service_slots(
-                        gemini_rows, STATE / 'gemini-slots.json', writable=salt_persistent)
+                        gemini_rows, STATE / 'gemini-slots.json',
+                        writable=salt_persistent, migrated_out=migrated_keys, service_prefix='gemini:')
                 except (OSError, ValueError, TypeError):
                     pass
                 for row in gemini_rows:
@@ -2870,23 +3077,39 @@ def local(*, read_cli=False, history_file=None, salt_file=None):
                 base=codex_base,
                 legacy_bindings=legacy_map,
                 writable=salt_persistent,
+                migrated_out=migrated_keys,
             )
         except Exception:
             codex = []
         try:
             bind_rows(
                 rows, codex, bindings, STATE / 'display-codes.json',
-                codex_base=codex_base, legacy_map=legacy_map, writable=salt_persistent)
+                codex_base=codex_base, legacy_map=legacy_map,
+                writable=salt_persistent, migrated_out=migrated_keys)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             pass
         try:
             update_quota_history(
                 rows, codex, bindings, codex_base=codex_base,
                 now_ts=now.timestamp(), history_file=history_file,
-                legacy_map=legacy_map, writable=salt_persistent)
+                legacy_map=legacy_map, writable=salt_persistent, migrated_out=migrated_keys)
         except Exception:
             pass
-    return dict(local=cost, codex=codex + unverified, rows=rows, sessions=sessions)
+    observed_keys = {k for k in bindings.values() if _is_salt_dependent_key(k)}
+    if salt_status == 'recreated' and not existing_salt_info.get('has_salt_marker'):
+        observed_services = {
+            svc for svc in (_service_from_key(k) for k in observed_keys) if svc is not None
+        }
+        existing_services = existing_salt_info.get('services', set())
+        if migrated_keys or not observed_keys:
+            salt_status = 'created'
+        elif existing_services and observed_services.isdisjoint(existing_services):
+            salt_status = 'created'
+    result = dict(local=cost, codex=codex + unverified, rows=rows, sessions=sessions)
+    salt_notice = _salt_notice_payload(salt_status, salt_persistent)
+    if salt_notice is not None:
+        result['saltNotice'] = salt_notice
+    return result
 
 
 if __name__ == '__main__':
@@ -2896,7 +3119,14 @@ if __name__ == '__main__':
             scan(HOME, dt.datetime.now(), counts)
             print(json.dumps(counts, allow_nan=False))
         elif sys.argv[1] == 'local':
-            print(json.dumps(local(read_cli=True), allow_nan=False))
+            fallback_salt = None
+            if len(sys.argv) == 3 and sys.argv[2] == '--fallback-salt-stdin':
+                raw_fallback = sys.stdin.read(128).strip()
+                if _SALT_HEX_RE.fullmatch(raw_fallback):
+                    fallback_salt = bytes.fromhex(raw_fallback)
+            elif len(sys.argv) != 2:
+                sys.exit(2)
+            print(json.dumps(local(read_cli=True, fallback_salt=fallback_salt), allow_nan=False))
         else:
             sys.exit(2)
     except Exception:

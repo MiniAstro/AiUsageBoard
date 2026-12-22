@@ -36,6 +36,48 @@ struct Names: Codable {
         }
         bindings = currentBindings
     }
+    func activeAliasConflict(_ alias: String, for generation: String, activeGenerations: Set<String>) -> Bool {
+        if let custom {
+            for (key, value) in custom where key != generation && value == alias && activeGenerations.contains(key) {
+                return true
+            }
+        }
+        if let bindings, bindings.count == labels.count {
+            for i in labels.indices where labels[i] == alias {
+                let bound = bindings[i]
+                if !bound.isEmpty && bound != generation && activeGenerations.contains(bound) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    @discardableResult
+    mutating func setAlias(_ alias: String?, for generation: String, activeGenerations: Set<String>) -> Bool {
+        if let alias, !alias.isEmpty {
+            if activeAliasConflict(alias, for: generation, activeGenerations: activeGenerations) {
+                return false
+            }
+            if var map = custom {
+                for (key, value) in map where key != generation && value == alias && !activeGenerations.contains(key) {
+                    map.removeValue(forKey: key)
+                }
+                custom = map.isEmpty ? nil : map
+            }
+            if var currentBindings = bindings, currentBindings.count == labels.count {
+                for i in labels.indices where labels[i] == alias {
+                    let bound = currentBindings[i]
+                    if bound.isEmpty || (bound != generation && !activeGenerations.contains(bound)) {
+                        labels[i] = ""
+                        currentBindings[i] = ""
+                    }
+                }
+                bindings = currentBindings
+            }
+        }
+        setAlias(alias, for: generation)
+        return true
+    }
     mutating func setAlias(_ alias: String?, for generation: String) {
         if var currentBindings = bindings, currentBindings.count == labels.count {
             for i in labels.indices where currentBindings[i] == generation {
@@ -155,9 +197,13 @@ struct PlanSettings {
         return value
     }
     mutating func apply(_ plan: String?, to target: PlanTarget, live: PlanTarget?,
-                        directory: URL? = Currency.directory) throws {
+                        directory: URL? = Currency.directory,
+                        persistencePaused: Bool = false) throws {
         guard target.revision == revision, live == target,
               plan.map(target.options.contains) ?? true else { throw CocoaError(.validationMissingMandatoryProperty) }
+        if persistencePaused && !target.generation.hasPrefix("profile:") {
+            throw CocoaError(.fileWriteNoPermission)
+        }
         if !target.durable { temporary[target.key] = plan; return }
         var next = saved
         next[target.key] = plan

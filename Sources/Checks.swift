@@ -25,6 +25,9 @@ import Foundation
         try Data(#"{"offline":{"code":"ABC123"}}"#.utf8).write(to: registry)
         precondition(Names.reserved("ABC123", registry: registry))
         precondition(!Names.reserved("DEF456", registry: registry))
+        try Data(#"{"claude:salted":{"code":"ABC123","generation":"11111111111111111111111111111111","saltVersion":1}}"#.utf8).write(to: registry)
+        precondition(Names.reserved("ABC123", registry: registry))
+        precondition(!Names.reserved("DEF456", registry: registry))
         var names = Names.read(directory)
         precondition(names.labels.allSatisfy { $0.isEmpty })
         precondition(!Names.valid("a@b") && !Names.valid("123456789"))
@@ -584,5 +587,311 @@ import Foundation
         let boundaryText = fBoundary60m.compactSummary(calendar: seoulCal)
         precondition(!boundaryText.contains("60분 뒤"))
         precondition(boundaryText == "오늘 12:59 소진 예상")
+
+        // 16. Orphaned alias reclamation after hash-salt loss + active duplicate alias rejection
+        let orphanDir = directory.appendingPathComponent("orphan-aliases", isDirectory: true)
+        try FileManager.default.createDirectory(at: orphanDir, withIntermediateDirectories: true)
+        var aliasStore = Names()
+        aliasStore.custom = [
+            "old-gen-a": "메인",
+            "orphan-b": "보조",
+            "active-2": "업무",
+        ]
+        try aliasStore.save(orphanDir)
+        let activeSet: Set<String> = ["new-gen-a", "active-2"]
+        // Re-entering "메인" (held only by orphaned "old-gen-a") succeeds and reclaims the orphan
+        precondition(aliasStore.setAlias("메인", for: "new-gen-a", activeGenerations: activeSet))
+        precondition(aliasStore.custom?["old-gen-a"] == nil)
+        precondition(aliasStore.custom?["new-gen-a"] == "메인")
+        // Unrelated orphan "orphan-b" is preserved
+        precondition(aliasStore.custom?["orphan-b"] == "보조")
+        try aliasStore.save(orphanDir)
+        let reloadedAliases = Names.read(orphanDir)
+        precondition(reloadedAliases.custom?["new-gen-a"] == "메인" && reloadedAliases.custom?["old-gen-a"] == nil)
+
+        // True duplicate against another currently active account ("active-2" holds "업무") MUST be rejected
+        precondition(!aliasStore.setAlias("업무", for: "new-gen-a", activeGenerations: activeSet))
+        precondition(aliasStore.custom?["new-gen-a"] == "메인" && aliasStore.custom?["active-2"] == "업무")
+
+        // Re-saving same alias on same active generation succeeds
+        precondition(aliasStore.setAlias("메인", for: "new-gen-a", activeGenerations: activeSet))
+        try aliasStore.save(orphanDir)
+
+        // Legacy positional labels/bindings orphan reclamation vs active conflict rejection
+        var positional = Names()
+        positional.labels = ["구별칭", "활성별칭"]
+        positional.bindings = ["old-pos-gen", "active-pos-gen"]
+        let posActive: Set<String> = ["new-pos-gen", "active-pos-gen"]
+        precondition(!positional.setAlias("활성별칭", for: "new-pos-gen", activeGenerations: posActive))
+        precondition(positional.labels[1] == "활성별칭")
+        precondition(positional.setAlias("구별칭", for: "new-pos-gen", activeGenerations: posActive))
+        precondition(positional.labels[0] == "" && positional.bindings?[0] == "")
+        precondition(positional.custom?["new-pos-gen"] == "구별칭")
+        try positional.save(orphanDir)
+
+        // 17. SaltNotice JSON decoding, SaltNoticeState lifecycle, Board display & theme tokens
+        let normalSnapJson = #"{"local":{"at":1000,"day":1.0,"month":2.0},"codex":[],"rows":[]}"#
+        let normalSnap = try JSONDecoder().decode(Snapshot.self, from: Data(normalSnapJson.utf8))
+        precondition(normalSnap.saltNotice == nil)
+        let normalBoard = Board(snapshot: normalSnap, now: 1000, currency: usd, names: Names(), plansReady: true)
+        precondition(normalBoard.displayedSaltNotice == nil)
+
+        let recreatedJson = #"{"local":{"at":1000,"day":1.0,"month":2.0},"codex":[],"rows":[],"saltNotice":{"code":"recreated","persistent":true}}"#
+        let recreatedSnap = try JSONDecoder().decode(Snapshot.self, from: Data(recreatedJson.utf8))
+        precondition(recreatedSnap.saltNotice == SaltNotice(code: .recreated, persistent: true))
+        precondition(recreatedSnap.saltNotice?.severity == .warning)
+        precondition(recreatedSnap.saltNotice?.isDismissible == true && recreatedSnap.saltNotice?.persistencePaused == false)
+        precondition(recreatedSnap.withoutCLI().saltNotice == recreatedSnap.saltNotice)
+
+        let repairedJson = #"{"local":{"at":1000,"day":1.0,"month":2.0},"codex":[],"rows":[],"saltNotice":{"code":"permissions_repaired","persistent":true}}"#
+        let repairedSnap = try JSONDecoder().decode(Snapshot.self, from: Data(repairedJson.utf8))
+        precondition(repairedSnap.saltNotice == SaltNotice(code: .permissionsRepaired, persistent: true))
+        precondition(repairedSnap.saltNotice?.severity == .info && repairedSnap.saltNotice?.isDismissible == true)
+        precondition(repairedSnap.saltNotice?.title.contains("0600") == true)
+
+        for rawCode in ["unsafe_permissions", "corrupt", "unsafe_owner", "symlink", "unreadable", "future_code"] {
+            let errJson = "{\"local\":{\"at\":1000,\"day\":1.0,\"month\":2.0},\"codex\":[],\"rows\":[],\"saltNotice\":{\"code\":\"\(rawCode)\",\"persistent\":false}}"
+            let errSnap = try JSONDecoder().decode(Snapshot.self, from: Data(errJson.utf8))
+            guard let notice = errSnap.saltNotice else { preconditionFailure() }
+            precondition(notice.severity == .error && !notice.isDismissible && notice.persistencePaused)
+            precondition(!notice.title.isEmpty && !notice.detail.isEmpty)
+            if rawCode == "future_code" {
+                precondition(notice.code == .unknown)
+            }
+        }
+
+        var noticeState = SaltNoticeState()
+        precondition(noticeState.active == nil)
+        // One-time recreated notice latches across subsequent nil refreshes until user dismisses
+        noticeState.apply(SaltNotice(code: .recreated, persistent: true))
+        precondition(noticeState.active?.code == .recreated)
+        noticeState.apply(nil)
+        precondition(noticeState.active?.code == .recreated)
+        noticeState.dismiss()
+        precondition(noticeState.active == nil)
+
+        // Managed Board hides banner immediately when state is dismissed even if snapshot still carries saltNotice
+        let dismissedManagedBoard = Board(
+            snapshot: recreatedSnap, now: 1000, currency: usd, names: Names(), plansReady: true,
+            saltNotice: noticeState.active, onDismissSaltNotice: {}
+        )
+        precondition(dismissedManagedBoard.displayedSaltNotice == nil)
+        let unmanagedBoard = Board(snapshot: recreatedSnap, now: 1000, currency: usd, names: Names(), plansReady: true)
+        precondition(unmanagedBoard.displayedSaltNotice?.code == .recreated)
+
+        // Active error notice cannot be manually dismissed while broken, and auto-clears once fixed
+        noticeState.apply(SaltNotice(code: .corrupt, persistent: false))
+        precondition(noticeState.active?.code == .corrupt)
+        noticeState.dismiss()
+        precondition(noticeState.active?.code == .corrupt)
+        noticeState.apply(nil)
+        precondition(noticeState.active == nil)
+
+        // Transition from error directly to recreated after user deletes corrupt file
+        noticeState.apply(SaltNotice(code: .corrupt, persistent: false))
+        noticeState.apply(SaltNotice(code: .recreated, persistent: true))
+        precondition(noticeState.active?.code == .recreated)
+        noticeState.dismiss()
+        precondition(noticeState.active == nil)
+
+        // Theme tokens and WCAG AA (>= 4.5:1) banner contrast checks for light and dark modes
+        func wcagContrast(_ fgHex: UInt32, _ bgHex: UInt32) -> Double {
+            func luminance(_ hex: UInt32) -> Double {
+                func channel(_ shift: UInt32) -> Double {
+                    let s = Double((hex >> shift) & 0xFF) / 255.0
+                    return s <= 0.03928 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4)
+                }
+                return 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+            }
+            let l1 = luminance(fgHex), l2 = luminance(bgHex)
+            return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+        }
+        let lightPalette = ShadcnTheme(isDark: false)
+        precondition(lightPalette.destructiveForegroundHex == 0xB91C1C && lightPalette.destructiveSoftHex == 0xFEF2F2)
+        precondition(lightPalette.warningSoft != darkPalette.warningSoft)
+        precondition(lightPalette.infoSoft != darkPalette.infoSoft)
+        precondition(lightPalette.destructiveSoft != darkPalette.destructiveSoft)
+        for palette in [lightPalette, darkPalette] {
+            precondition(wcagContrast(palette.destructiveForegroundHex, palette.destructiveSoftHex) >= 4.5)
+            precondition(wcagContrast(palette.warningForegroundHex, palette.warningSoftHex) >= 4.5)
+            precondition(wcagContrast(palette.infoForegroundHex, palette.infoSoftHex) >= 4.5)
+        }
+        precondition(wcagContrast(lightPalette.destructiveForegroundHex, lightPalette.destructiveSoftHex) >= 5.5)
+
+        // 18. Snapshot.persistCache best-effort & persistencePaused protection
+        let cacheDir = directory.appendingPathComponent("cache-policy", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let cacheFile = cacheDir.appendingPathComponent("summary.json")
+        let healthyData = Data(normalSnapJson.utf8)
+        Snapshot.persistCache(healthyData, for: normalSnap, to: cacheFile)
+        precondition((try? Data(contentsOf: cacheFile)) == healthyData)
+        let cacheMode = (try FileManager.default.attributesOfItem(atPath: cacheFile.path)[.posixPermissions] as? NSNumber)?.intValue
+        precondition(cacheMode == 0o600)
+        // persistencePaused snapshot must NOT overwrite existing summary.json cache
+        let pausedSnapJson = #"{"local":{"at":2000,"day":9.0,"month":9.0},"codex":[],"rows":[],"saltNotice":{"code":"corrupt","persistent":false}}"#
+        let pausedSnap = try JSONDecoder().decode(Snapshot.self, from: Data(pausedSnapJson.utf8))
+        Snapshot.persistCache(Data(pausedSnapJson.utf8), for: pausedSnap, to: cacheFile)
+        precondition((try? Data(contentsOf: cacheFile)) == healthyData)
+        // nil URL or unwritable parent must be a silent no-op (never throw or discard decoded snapshot)
+        Snapshot.persistCache(healthyData, for: normalSnap, to: nil)
+        Snapshot.persistCache(healthyData, for: normalSnap, to: cacheDir.appendingPathComponent("missing-parent/summary.json"))
+
+        // 19. persistencePaused blocks detected-account PlanSettings persistence while allowing manual profiles
+        let pausedPlanDir = directory.appendingPathComponent("paused-plans", isDirectory: true)
+        try FileManager.default.createDirectory(at: pausedPlanDir, withIntermediateDirectories: true)
+        var pausedPlans = PlanSettings()
+        let detectedGem = mixed.planTarget(0, now: 123, revision: pausedPlans.revision)!
+        let detectedCodex = mixed.planTarget(1, now: 123, revision: pausedPlans.revision)!
+        do {
+            try pausedPlans.apply("AI Pro", to: detectedGem, live: detectedGem, directory: pausedPlanDir, persistencePaused: true)
+            preconditionFailure()
+        } catch {}
+        do {
+            try pausedPlans.apply("Pro", to: detectedCodex, live: detectedCodex, directory: pausedPlanDir, persistencePaused: true)
+            preconditionFailure()
+        } catch {}
+        precondition(pausedPlans.choice(detectedGem) == nil && pausedPlans.choice(detectedCodex) == nil)
+        precondition(!FileManager.default.fileExists(atPath: pausedPlanDir.appendingPathComponent("plans.json").path))
+        // Manual profile (profile:*) does not depend on hash-salt and remains editable while persistencePaused == true
+        try pausedPlans.addProfile("Claude", reserved: [], directory: pausedPlanDir)
+        let manualProfile = pausedPlans.profiles[0]
+        try pausedPlans.apply("Max", to: manualProfile, live: manualProfile, directory: pausedPlanDir, persistencePaused: true)
+        let reloadedPausedPlans = PlanSettings.read(pausedPlanDir)
+        let reloadedProfile = reloadedPausedPlans.profiles[0]
+        precondition(reloadedPausedPlans.choice(reloadedProfile) == "Max")
+
+        // 20. AccountListLayout: full expansion by default, safe scroll only when exceeding screen height
+        // Typical desktop/laptop screen heights (1080pt & 1440pt): 1, 5, 8, 10 accounts expand fully without scroll
+        for screenHeight in [CGFloat(1080), CGFloat(1440)] {
+            for count in [1, 5, 8, 10] {
+                let layout = AccountListLayout.resolve(
+                    accountCount: count,
+                    visibleScreenHeight: screenHeight
+                )
+                precondition(!layout.shouldScroll && layout.scrollViewportHeight == nil)
+                precondition(layout.estimatedContentHeight <= layout.maxListHeight)
+            }
+        }
+        // 10 and 12 accounts + 1 expanded burn-forecast drawer on 1440pt screen (and headless nil fallback): no scroll
+        for screenHeight: CGFloat? in [1440, nil] {
+            for count in [1, 5, 8, 10, 12] {
+                let expanded = AccountListLayout.resolve(
+                    accountCount: count,
+                    hasExpandedDrawer: true,
+                    visibleScreenHeight: screenHeight
+                )
+                precondition(!expanded.shouldScroll && expanded.scrollViewportHeight == nil)
+            }
+            // Even with saltNotice banner active, 12 accounts + 1 expanded drawer fits on 1440pt / default fallback
+            let withBanner = AccountListLayout.resolve(
+                accountCount: 12,
+                hasExpandedDrawer: true,
+                visibleScreenHeight: screenHeight,
+                hasSaltNotice: true
+            )
+            precondition(!withBanner.shouldScroll && withBanner.scrollViewportHeight == nil)
+        }
+        // On 1080pt screen: 7 accounts + 1 drawer fits without scroll, while 10 accounts + 1 drawer safely switches to scroll
+        let fit1080Drawer = AccountListLayout.resolve(
+            accountCount: 7,
+            hasExpandedDrawer: true,
+            visibleScreenHeight: 1080
+        )
+        precondition(!fit1080Drawer.shouldScroll && fit1080Drawer.scrollViewportHeight == nil)
+        let overflow1080Drawer = AccountListLayout.resolve(
+            accountCount: 10,
+            hasExpandedDrawer: true,
+            visibleScreenHeight: 1080
+        )
+        precondition(overflow1080Drawer.shouldScroll && overflow1080Drawer.scrollViewportHeight == overflow1080Drawer.maxListHeight)
+        precondition(overflow1080Drawer.maxListHeight + AccountListLayout.nonListChromeHeight + AccountListLayout.popoverScreenMargin <= 1080)
+
+        // Extreme account count (30 accounts) triggers safe scroll within screen available height on all screens
+        for screenHeight: CGFloat? in [1080, 1440, nil] {
+            let extreme = AccountListLayout.resolve(
+                accountCount: 30,
+                visibleScreenHeight: screenHeight
+            )
+            precondition(extreme.shouldScroll)
+            precondition(extreme.scrollViewportHeight == extreme.maxListHeight)
+            let effectiveScreen = screenHeight ?? AccountListLayout.defaultVisibleScreenHeight
+            precondition(extreme.maxListHeight <= effectiveScreen - AccountListLayout.nonListChromeHeight - AccountListLayout.popoverScreenMargin)
+        }
+
+        // Very small screen height (640pt): small list stays expanded, larger lists safely scroll inside available height
+        let small2 = AccountListLayout.resolve(accountCount: 2, visibleScreenHeight: 640)
+        precondition(!small2.shouldScroll && small2.scrollViewportHeight == nil)
+        let small8 = AccountListLayout.resolve(accountCount: 8, visibleScreenHeight: 640)
+        precondition(small8.shouldScroll && small8.scrollViewportHeight == small8.maxListHeight)
+        precondition(small8.maxListHeight + AccountListLayout.nonListChromeHeight + AccountListLayout.popoverScreenMargin <= 640)
+        // Very small screen (640pt) + saltNotice banner stays strictly inside screen bounds (no 120pt forced overflow)
+        let smallBanner = AccountListLayout.resolve(accountCount: 8, visibleScreenHeight: 640, hasSaltNotice: true)
+        precondition(smallBanner.shouldScroll && smallBanner.maxListHeight < AccountListLayout.minScrollHeight)
+        precondition(smallBanner.maxListHeight >= AccountListLayout.absoluteMinScrollHeight)
+        precondition(
+            smallBanner.maxListHeight
+                + AccountListLayout.nonListChromeHeight
+                + AccountListLayout.saltNoticeBannerHeight
+                <= 640 - AccountListLayout.popoverScreenMargin
+        )
+        // Extreme hypothetical tiny screen clamps safely to absoluteMinScrollHeight (never <= 0)
+        let tinyScreen = AccountListLayout.resolve(accountCount: 8, visibleScreenHeight: 500, hasSaltNotice: true)
+        precondition(tinyScreen.shouldScroll && tinyScreen.maxListHeight == AccountListLayout.absoluteMinScrollHeight)
+        // Extra chrome height (e.g., Beta onboarding/summary cards) reduces available height proportionally
+        let withExtra = AccountListLayout.resolve(
+            accountCount: 8,
+            visibleScreenHeight: 800,
+            extraChromeHeight: AccountListLayout.betaOnboardingBannerHeight + AccountListLayout.betaSummaryHeaderHeight + AccountListLayout.betaSummaryRowHeight,
+            rowExtraHeight: AccountListLayout.betaRowVerticalPaddingDelta
+        )
+        precondition(withExtra.shouldScroll)
+        precondition(
+            withExtra.maxListHeight
+                + AccountListLayout.nonListChromeHeight
+                + AccountListLayout.betaOnboardingBannerHeight
+                + AccountListLayout.betaSummaryHeaderHeight
+                + AccountListLayout.betaSummaryRowHeight
+                <= 800 - AccountListLayout.popoverScreenMargin
+        )
+
+        // Invalid/non-positive screen heights fall back safely to defaultVisibleScreenHeight
+        let defaultMax = AccountListLayout.availableListHeight(visibleScreenHeight: nil)
+        precondition(AccountListLayout.availableListHeight(visibleScreenHeight: 0) == defaultMax)
+        precondition(AccountListLayout.availableListHeight(visibleScreenHeight: -200) == defaultMax)
+        precondition(AccountListLayout.availableListHeight(visibleScreenHeight: .nan) == defaultMax)
+        precondition(AccountListLayout.availableListHeight(visibleScreenHeight: .infinity) == defaultMax)
+
+        // Board.resolvedAccountListLayout end-to-end integration with real Snapshot rows
+        func makeAccountRows(_ count: Int) -> [Row?] {
+            (0..<count).map { idx in
+                Row(
+                    at: baseEpoch,
+                    short: Limit(left: 55, reset: baseEpoch + 3 * 3600),
+                    week: Limit(left: 70, reset: baseEpoch + 4 * 86_400),
+                    claudeTier: "Max",
+                    claudePlan: "Max",
+                    service: "Claude",
+                    generation: "acc-\(idx)",
+                    code: String(format: "A%05d", idx),
+                    shortHistory: [QuotaSample(at: baseEpoch - 1800, rem: 65), QuotaSample(at: baseEpoch, rem: 55)]
+                )
+            }
+        }
+        let snap10 = Snapshot(local: Money(at: baseEpoch, day: 2.0, month: 20.0), codex: [], rows: makeAccountRows(10))
+        let board10Default = Board(snapshot: snap10, now: baseEpoch, currency: usd, names: Names(), plansReady: true)
+        precondition(!board10Default.resolvedAccountListLayout().shouldScroll)
+        precondition(!board10Default.resolvedAccountListLayout(expandedRowID: "acc-0").shouldScroll)
+        let board10Small = Board(
+            snapshot: snap10, now: baseEpoch, currency: usd, names: Names(), plansReady: true,
+            availableScreenHeight: 640
+        )
+        precondition(board10Small.resolvedAccountListLayout().shouldScroll)
+        let snap30 = Snapshot(local: Money(at: baseEpoch, day: 2.0, month: 20.0), codex: [], rows: makeAccountRows(30))
+        let board30 = Board(
+            snapshot: snap30, now: baseEpoch, currency: usd, names: Names(), plansReady: true,
+            availableScreenHeight: 1440
+        )
+        let layout30 = board30.resolvedAccountListLayout()
+        precondition(layout30.shouldScroll && layout30.scrollViewportHeight == layout30.maxListHeight)
     }
 }

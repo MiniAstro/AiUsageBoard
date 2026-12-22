@@ -14,6 +14,15 @@ import SwiftUI
     @Published var status = ""
     @Published var gate = DisplayGate()
     @Published var notice = ""
+    @Published var saltNoticeState = SaltNoticeState()
+    @Published var availableScreenHeight: CGFloat? = nil
+    var activeSaltNotice: SaltNotice? { saltNoticeState.active }
+    #if !BETA
+    private let sessionFallbackSalt: String = {
+        var rng = SystemRandomNumberGenerator()
+        return (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &rng)) }.joined()
+    }()
+    #endif
     private var busy = false
     private var fetchingRate = false
     private var timer: AnyCancellable?
@@ -24,6 +33,9 @@ import SwiftUI
     func setTheme(_ mode: ThemeMode) {
         theme = mode
         mode.save()
+    }
+    func dismissSaltNotice() {
+        saltNoticeState.dismiss()
     }
     func toggleCurrency() {
         let outcome: (currency: Currency, decision: CurrencyToggleDecision)
@@ -59,6 +71,11 @@ import SwiftUI
     }
     func changePlan(_ value: String?, index: Int?, target: PlanTarget) {
         guard gate.ready else { return }
+        let paused = activeSaltNotice?.persistencePaused == true
+        if paused && (index != nil || !target.generation.hasPrefix("profile:")) {
+            notice = "hash-salt 오류로 감지된 계정 플랜 저장이 일시 중단되었습니다"
+            return
+        }
         let live: PlanTarget?
         if let index {
             live = snapshot?.planTarget(index, now: Date().timeIntervalSince1970, revision: plans.revision)
@@ -66,7 +83,7 @@ import SwiftUI
             live = plans.profiles.first { $0 == target }
         }
         do {
-            try plans.apply(value, to: target, live: live)
+            try plans.apply(value, to: target, live: live, persistencePaused: paused)
             notice = value == nil ? "직접 지정 해제" : (target.durable ? "플랜 저장됨" : "이번 조회에만 적용")
         } catch { notice = "플랜 저장 실패 · 계정과 갱신 상태를 확인하세요" }
     }
@@ -94,24 +111,28 @@ import SwiftUI
             offline = await !updated
             #else
             async let updated = Rate.update(Currency.directory)
+            let sessionSalt = sessionFallbackSalt
             let result = await Task.detached(priority: .utility) { () -> Snapshot? in
                 guard let script = Bundle.main.resourceURL?.appendingPathComponent("usage.py").path,
                       FileManager.default.isReadableFile(atPath: script),
-                      let python = PythonRuntime.executable(),
-                      let url = Snapshot.url else { return nil }
-                let task = Process(), pipe = Pipe()
+                      let python = PythonRuntime.executable() else { return nil }
+                let task = Process(), pipe = Pipe(), inputPipe = Pipe()
                 task.executableURL = python
-                task.arguments = ["-I", script, "local"]
+                task.arguments = ["-I", script, "local", "--fallback-salt-stdin"]
+                task.standardInput = inputPipe
                 task.standardOutput = pipe
                 task.standardError = FileHandle.nullDevice
                 do {
                     try task.run()
+                    if let saltData = (sessionSalt + "\n").data(using: .utf8) {
+                        try? inputPipe.fileHandleForWriting.write(contentsOf: saltData)
+                    }
+                    try? inputPipe.fileHandleForWriting.close()
                     let data = pipe.fileHandleForReading.readDataToEndOfFile()
                     task.waitUntilExit()
                     guard task.terminationStatus == 0 else { return nil }
                     let value = try JSONDecoder().decode(Snapshot.self, from: data)
-                    try data.write(to: url, options: .atomic)
-                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                    Snapshot.persistCache(data, for: value)
                     return value
                 } catch { return nil }
             }.value
@@ -120,12 +141,15 @@ import SwiftUI
             currency = Currency.read()
             var saved = true
             if let result {
-                var migrated = names
-                migrated.bind(result.rows)
-                if migrated.bindings != names.bindings {
-                    do { try migrated.save(); names = migrated } catch { saved = false }
+                if result.saltNotice?.persistencePaused != true {
+                    var migrated = names
+                    migrated.bind(result.rows)
+                    if migrated.bindings != names.bindings {
+                        do { try migrated.save(); names = migrated } catch { saved = false }
+                    }
                 }
                 snapshot = result
+                saltNoticeState.apply(result.saltNotice)
             }
             #if BETA
             snapshot = result
@@ -217,16 +241,21 @@ struct Panel: View {
         }
     }
     private var planSelector: some View {
-        Menu("플랜 설정") {
-            if let snapshot = store.snapshot {
-                let now = Date().timeIntervalSince1970
-                ForEach(Array(snapshot.accountRows.indices), id: \.self) { i in
-                    if let target = snapshot.planTarget(i, now: now, revision: store.plans.revision) {
-                        planMenu(target, store.names.title(i, row: snapshot.accountRows[i]), i)
+        let paused = store.activeSaltNotice?.persistencePaused == true
+        return Menu("플랜 설정") {
+            if paused {
+                Text("hash-salt 오류로 감지된 계정 플랜 저장 일시 중단")
+            } else {
+                if let snapshot = store.snapshot {
+                    let now = Date().timeIntervalSince1970
+                    ForEach(Array(snapshot.accountRows.indices), id: \.self) { i in
+                        if let target = snapshot.planTarget(i, now: now, revision: store.plans.revision) {
+                            planMenu(target, store.names.title(i, row: snapshot.accountRows[i]), i)
+                        }
                     }
                 }
+                Text("측정 계정은 최근 30분 이내만 표시")
             }
-            Text("측정 계정은 최근 30분 이내만 표시")
             Divider()
             ForEach(store.plans.profiles, id: \.generation) { profile in
                 planMenu(profile, profile.profileCode + " · 직접", nil)
@@ -266,7 +295,8 @@ struct Panel: View {
                              guard store.gate.ready, let rows = store.snapshot?.accountRows, rows.indices.contains(i) else { return nil }
                              return rows[i]?.generation
                          },
-                         reserved: Set(store.snapshot?.accountRows.compactMap { $0?.code } ?? [])) { editing = false }
+                         reserved: Set(store.snapshot?.accountRows.compactMap { $0?.code } ?? []),
+                         persistencePaused: store.activeSaltNotice?.persistencePaused == true) { editing = false }
                 #endif
             } else {
                 VStack(spacing: 10) {
@@ -352,10 +382,19 @@ struct Panel: View {
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.border, lineWidth: 1))
                     }
                     #endif
+                    #if BETA
+                    let hasOnboardingBanner = !Source.hasAnyConnection
+                    #else
+                    let hasOnboardingBanner = false
+                    #endif
                     TimelineView(.periodic(from: .now, by: 30)) { context in
                         Board(snapshot: store.snapshot, now: context.date.timeIntervalSince1970, currency: store.currency,
                               names: store.names, plans: store.plans, plansReady: store.gate.ready,
-                              themeMode: store.theme, onThemeChange: { store.setTheme($0) }) {
+                              themeMode: store.theme, onThemeChange: { store.setTheme($0) },
+                              saltNotice: store.activeSaltNotice,
+                              onDismissSaltNotice: { store.dismissSaltNotice() },
+                              availableScreenHeight: store.availableScreenHeight,
+                              hasOnboardingBanner: hasOnboardingBanner) {
                             store.toggleCurrency()
                         }
                     }
@@ -445,11 +484,70 @@ struct Panel: View {
     }
 }
 
+@MainActor final class PopoverHostingController<Content: View>: NSHostingController<Content> {
+    var onSizeChange: ((NSSize) -> Void)?
+    private var lastReportedSize: NSSize = .zero
+    private var pendingLayoutSync = false
+
+    private func isDifferentSize(_ lhs: NSSize, _ rhs: NSSize) -> Bool {
+        abs(lhs.width - rhs.width) > 0.5 || abs(lhs.height - rhs.height) > 0.5
+    }
+
+    func primeInitialSize(_ size: NSSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        lastReportedSize = size
+        if isDifferentSize(preferredContentSize, size) {
+            preferredContentSize = size
+        }
+    }
+
+    private func scheduleSizeSync(for size: NSSize) {
+        guard size.width > 0, size.height > 0, isDifferentSize(size, lastReportedSize) else { return }
+        guard !pendingLayoutSync else { return }
+        pendingLayoutSync = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingLayoutSync = false
+            let latest = self.view.fittingSize
+            let target = (latest.width > 0 && latest.height > 0) ? latest : size
+            guard self.isDifferentSize(target, self.lastReportedSize) else { return }
+            self.lastReportedSize = target
+            if self.isDifferentSize(self.preferredContentSize, target) {
+                self.preferredContentSize = target
+            }
+            self.onSizeChange?(target)
+        }
+    }
+
+    override var preferredContentSize: NSSize {
+        didSet {
+            scheduleSizeSync(for: preferredContentSize)
+        }
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        scheduleSizeSync(for: view.fittingSize)
+    }
+}
+
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let store = Store()
     private let popover = NSPopover()
     private var item: NSStatusItem!
     private var observers = Set<AnyCancellable>()
+
+    private func currentVisibleScreenHeight() -> CGFloat? {
+        let screen = item?.button?.window?.screen ?? NSScreen.main
+        return screen?.visibleFrame.height
+    }
+
+    private func syncPopoverSize(_ size: NSSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        let current = popover.contentSize
+        guard abs(current.width - size.width) > 0.5 || abs(current.height - size.height) > 0.5 else { return }
+        popover.contentSize = size
+    }
 
     private func applyAppearance(_ mode: ThemeMode) {
         let appearance = mode.nsAppearance
@@ -495,6 +593,14 @@ struct Panel: View {
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
             .receive(on: RunLoop.main).sink { [weak self] _ in self?.store.refresh() }
             .store(in: &observers)
+        store.availableScreenHeight = currentVisibleScreenHeight()
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.store.availableScreenHeight = self.currentVisibleScreenHeight()
+            }
+            .store(in: &observers)
         store.refresh()
     }
 
@@ -510,11 +616,21 @@ struct Panel: View {
             return
         }
         guard let button = item.button else { return }
-        let host = NSHostingController(rootView: Panel(store: store))
+        store.availableScreenHeight = currentVisibleScreenHeight()
+        let host = PopoverHostingController(rootView: Panel(store: store))
         host.sizingOptions = [.preferredContentSize]
+        host.onSizeChange = { [weak self, weak host] size in
+            guard let self, let host, self.popover.contentViewController === host else { return }
+            self.syncPopoverSize(size)
+        }
         popover.contentViewController = host
         applyAppearance(store.theme)
-        popover.contentSize = host.view.fittingSize
+        host.view.layoutSubtreeIfNeeded()
+        let initialSize = host.view.fittingSize
+        if initialSize.width > 0, initialSize.height > 0 {
+            host.primeInitialSize(initialSize)
+            syncPopoverSize(initialSize)
+        }
         NSApp.activate()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         applyAppearance(store.theme)
@@ -523,7 +639,9 @@ struct Panel: View {
 
     func popoverDidClose(_ notification: Notification) {
         store.notice = ""
+        (popover.contentViewController as? PopoverHostingController<Panel>)?.onSizeChange = nil
         popover.contentViewController = nil
+        popover.contentSize = .zero
         #if BETA
         if store.configuring { store.configuring = false; store.refresh() }
         #endif

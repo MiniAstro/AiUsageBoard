@@ -1903,35 +1903,43 @@ time.sleep(30)
             self.assertIsNone(u.salt_file_path(bad_path))
         self.assertFalse((untouched_state / 'hash-salt').exists())
 
-        # 4. Symlink salt file, symlink ancestor, unsafe permissions (0o644), and corrupt salt rejected
+        # 4. Symlink salt file, symlink ancestor, corrupt salt rejected; own valid loose salt auto-repaired to 0o600
         sentinel = self.root / 'salt-sentinel.txt'
         sentinel.write_text('a' * 64)
-        sentinel.chmod(0o600)
+        sentinel.chmod(0o644)
         sym_salt = self.root / 'sym-hash-salt'
         sym_salt.symlink_to(sentinel)
-        _, pers_sym = u.load_or_create_salt(salt_file=sym_salt)
+        _, pers_sym, status_sym = u.resolve_salt(salt_file=sym_salt)
         self.assertFalse(pers_sym)
+        self.assertEqual(status_sym, 'symlink')
         self.assertEqual(sentinel.read_text(), 'a' * 64)
+        self.assertEqual(stat.S_IMODE(sentinel.stat().st_mode), 0o644)
 
         real_dir = self.root / 'real-salt-dir'
         real_dir.mkdir(mode=0o700)
         sym_dir = self.root / 'sym-salt-dir'
         sym_dir.symlink_to(real_dir)
-        _, pers_sym_dir = u.load_or_create_salt(salt_file=sym_dir / 'sub' / 'hash-salt')
+        _, pers_sym_dir, status_sym_dir = u.resolve_salt(salt_file=sym_dir / 'sub' / 'hash-salt')
         self.assertFalse(pers_sym_dir)
+        self.assertEqual(status_sym_dir, 'symlink')
         self.assertFalse((real_dir / 'sub').exists())
 
         loose_salt = self.root / 'loose-salt'
         loose_salt.write_text('b' * 64)
         loose_salt.chmod(0o644)
-        _, pers_loose = u.load_or_create_salt(salt_file=loose_salt)
-        self.assertFalse(pers_loose)
+        repaired_bytes, pers_loose, status_loose = u.resolve_salt(salt_file=loose_salt)
+        self.assertTrue(pers_loose)
+        self.assertEqual(status_loose, 'permissions_repaired')
+        self.assertEqual(repaired_bytes, bytes.fromhex('b' * 64))
+        self.assertEqual(stat.S_IMODE(loose_salt.stat().st_mode), 0o600)
 
         corrupt_salt = self.root / 'corrupt-salt'
         corrupt_salt.write_text('not-hex-salt')
-        corrupt_salt.chmod(0o600)
-        _, pers_corrupt = u.load_or_create_salt(salt_file=corrupt_salt)
+        corrupt_salt.chmod(0o644)
+        _, pers_corrupt, status_corrupt = u.resolve_salt(salt_file=corrupt_salt)
         self.assertFalse(pers_corrupt)
+        self.assertEqual(status_corrupt, 'corrupt')
+        self.assertEqual(stat.S_IMODE(corrupt_salt.stat().st_mode), 0o644)
 
         # 5. Ephemeral fallback when salt cannot be created/read: local() succeeds without polluting disk
         ro_state = self.root / 'ro-state'
@@ -2151,10 +2159,11 @@ time.sleep(30)
                     patch.object(u, 'current_codex', side_effect=make_codex_cli):
                 return u.local(read_cli=True, history_file=mig_hist)
 
-        # First run after upgrade: migrates observed accounts cleanly
+        # First run after upgrade: migrates observed accounts cleanly without false salt-loss alert
         summary1 = run_migration()
         self.assertTrue(mig_salt.exists())
         self.assertEqual(stat.S_IMODE(mig_salt.stat().st_mode), 0o600)
+        self.assertNotIn('saltNotice', summary1)
         salt_bytes, pers = u.load_or_create_salt(salt_file=mig_salt)
         self.assertTrue(pers)
 
@@ -2198,14 +2207,15 @@ time.sleep(30)
         self.assertNotIn('claude:' + leg_c2, reg)
         self.assertNotIn('gemini:' + leg_g1, reg)
         self.assertNotIn('codex:' + leg_x1, reg)
-        self.assertEqual(reg['claude:' + hmac_c1], dict(code='C1A2B3', generation='11' * 16))
-        self.assertEqual(reg['claude:' + hmac_c2], dict(code='C2D3E4', generation='33' * 16))
-        self.assertEqual(reg['gemini:' + hmac_g1], dict(code='G1H2J3', generation='44' * 16))
-        self.assertEqual(reg['codex:' + hmac_x1], dict(code='X1M2N3', generation='66' * 16))
-        # Unobserved legacy entries remain untouched
+        self.assertEqual(reg['claude:' + hmac_c1], dict(code='C1A2B3', generation='11' * 16, saltVersion=1))
+        self.assertEqual(reg['claude:' + hmac_c2], dict(code='C2D3E4', generation='33' * 16, saltVersion=1))
+        self.assertEqual(reg['gemini:' + hmac_g1], dict(code='G1H2J3', generation='44' * 16, saltVersion=1))
+        self.assertEqual(reg['codex:' + hmac_x1], dict(code='X1M2N3', generation='66' * 16, saltVersion=1))
+        # Unobserved legacy entries remain untouched (no premature saltVersion marker)
         self.assertEqual(reg['claude:' + leg_c_unobs], dict(code='C9Z8Y7', generation='22' * 16))
         self.assertEqual(reg['gemini:' + leg_g_unobs], dict(code='G9K8L7', generation='55' * 16))
         self.assertEqual(reg['codex:' + leg_x_unobs], dict(code='X9P8Q7', generation='77' * 16))
+        self.assertEqual(json.loads(mig_hist.read_text()).get('saltVersion'), 1)
 
         hist_after, _ = u.load_quota_history(mig_hist)
         self.assertNotIn('claude:' + leg_c1, hist_after)
@@ -2241,10 +2251,15 @@ time.sleep(30)
         self.assertEqual(c_slots3, {hmac_c1: 0, hmac_c_unobs: 1, hmac_c2: 2})
         reg3 = json.loads((mig_state / 'display-codes.json').read_text())
         self.assertNotIn('claude:' + leg_c_unobs, reg3)
-        self.assertEqual(reg3['claude:' + hmac_c_unobs], dict(code='C9Z8Y7', generation='22' * 16))
+        self.assertEqual(reg3['claude:' + hmac_c_unobs], dict(code='C9Z8Y7', generation='22' * 16, saltVersion=1))
         hist3, _ = u.load_quota_history(mig_hist)
         self.assertNotIn('claude:' + leg_c_unobs, hist3)
         self.assertIn('claude:' + hmac_c_unobs, hist3)
+
+        # Deleting hash-salt AFTER v1.3.1 HMAC migration is a real salt loss and MUST emit recreated
+        mig_salt.unlink()
+        summary_after_loss = run_migration(payload_override=payload_with_unobs)
+        self.assertEqual(summary_after_loss.get('saltNotice'), dict(code='recreated', persistent=True))
 
         # Edge case: BOTH legacy and new HMAC keys already present -> preserves new value, removes legacy, compacts slots, deduplicates timestamps
         both_dir = self.root / 'both-exist'
@@ -2268,7 +2283,7 @@ time.sleep(30)
                     legacy_map={'claude:' + hmac_c1: 'claude:' + leg_c1})
         self.assertEqual(b_rows[0], dict(code='NEW456', generation='bb' * 16))
         reg_merged = json.loads(both_reg.read_text())
-        self.assertEqual(reg_merged, {'claude:' + hmac_c1: dict(code='NEW456', generation='bb' * 16)})
+        self.assertEqual(reg_merged, {'claude:' + hmac_c1: dict(code='NEW456', generation='bb' * 16, saltVersion=1)})
 
         both_hist = both_dir / 'quota-history.json'
         u.save_quota_history(both_hist, {
@@ -2336,6 +2351,708 @@ time.sleep(30)
             self.assertNotIn('slot', row)
             self.assertIn('_hash', row)
             self.assertIn('_legacy_hash', row)
+
+    def test_salt_recovery_fresh_recreated_permission_repair_and_stable_fallback(self):
+        import stat
+        import subprocess
+        import sys
+
+        now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
+        future_ms = int((now_ts + 3600) * 1000)
+        s_res_iso = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=3)).isoformat().replace('+00:00', 'Z')
+        oauth_resp = dict(five_hour=dict(utilization=25.0, resets_at=s_res_iso))
+
+        claude_dir = self.root / '.claude'
+        claude_dir.mkdir(exist_ok=True)
+        (claude_dir / '.credentials.json').write_text(json.dumps(dict(claudeAiOauth=dict(
+            accessToken='sk-ant-rec-token',
+            expiresAt=future_ms,
+            accountUuid='rec-au',
+            organizationUuid='rec-ou',
+        ))))
+
+        def run_local(state_dir, salt_path, hist_path, *, fallback_salt=None):
+            with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', state_dir), \
+                    patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(salt_path), 'CLAUDE_CONFIG_DIR': ''}), \
+                    patch.object(u, 'fetch_teamai_usage', return_value=None), \
+                    patch.object(u, 'fetch_claude_oauth_usage', return_value=oauth_resp), \
+                    patch.object(u, 'current_gemini_oauth', return_value=None), \
+                    patch.object(u, 'current_codex', return_value=None):
+                return u.local(read_cli=True, history_file=hist_path, fallback_salt=fallback_salt)
+
+        # 1. Fresh install (no existing persistent data): creates salt, NO saltNotice
+        fresh_state = self.root / 'fresh-state'
+        fresh_salt = fresh_state / 'hash-salt'
+        fresh_hist = self.root / 'fresh-hist' / 'quota-history.json'
+        first = run_local(fresh_state, fresh_salt, fresh_hist)
+        self.assertTrue(fresh_salt.exists())
+        self.assertEqual(stat.S_IMODE(fresh_salt.stat().st_mode), 0o600)
+        self.assertNotIn('saltNotice', first)
+        self.assertEqual(len(first['rows']), 1)
+        orig_code = first['rows'][0]['code']
+        orig_gen = first['rows'][0]['generation']
+        orig_salt_hex = fresh_salt.read_text(encoding='ascii')
+
+        # Empty persistent files must not trigger false salt recreation warning
+        empty_state = self.root / 'empty-data-state'
+        empty_state.mkdir(mode=0o700)
+        u.atomic(empty_state / 'claude-slots.json', {})
+        u.atomic(empty_state / 'display-codes.json', {})
+        empty_hist = self.root / 'empty-hist' / 'quota-history.json'
+        u.save_quota_history(empty_hist, {})
+        empty_run = run_local(empty_state, empty_state / 'hash-salt', empty_hist)
+        self.assertNotIn('saltNotice', empty_run)
+
+        # 2. Deleting hash-salt when persistent data exists -> recreates salt + reports recreated (once)
+        fresh_salt.unlink()
+        recreated = run_local(fresh_state, fresh_salt, fresh_hist)
+        self.assertTrue(fresh_salt.exists())
+        self.assertEqual(stat.S_IMODE(fresh_salt.stat().st_mode), 0o600)
+        new_salt_hex = fresh_salt.read_text(encoding='ascii')
+        self.assertNotEqual(new_salt_hex, orig_salt_hex)
+        self.assertEqual(recreated.get('saltNotice'), dict(code='recreated', persistent=True))
+        # Subsequent run finds healthy salt -> no saltNotice
+        after_recreate = run_local(fresh_state, fresh_salt, fresh_hist)
+        self.assertNotIn('saltNotice', after_recreate)
+        self.assertEqual(after_recreate['rows'][0]['code'], recreated['rows'][0]['code'])
+        self.assertEqual(after_recreate['rows'][0]['generation'], recreated['rows'][0]['generation'])
+
+        # Verify each persistent file type individually triggers recreated detection for matching service
+        for idx, kind in enumerate(('claude-slots', 'gemini-slots', 'codex-slots', 'display-codes', 'quota-history')):
+            t_state = self.root / f'trigger-{idx}'
+            t_state.mkdir(mode=0o700)
+            t_salt = t_state / 'hash-salt'
+            t_hist = self.root / f'trigger-hist-{idx}' / 'quota-history.json'
+            if kind.endswith('-slots'):
+                u.atomic(t_state / f'{kind}.json', {'a' * 64: 0})
+            elif kind == 'display-codes':
+                u.atomic(t_state / 'display-codes.json', {'claude:' + 'a' * 64: dict(code='A1B2C3', generation='1' * 32)})
+            else:
+                u.save_quota_history(t_hist, {'claude:' + 'a' * 64: [dict(at=now_ts - 60, s_rem=80.0)]})
+            if kind == 'gemini-slots':
+                gem_row = lambda _home: dict(
+                    _hash=u.digest('gemini-account:trigger@example.invalid'),
+                    _legacy_hash=u.legacy_digest('gemini-account:trigger@example.invalid'),
+                    at=now_ts, service='Gemini', sourceLabel='Gemini CLI',
+                    short=dict(left=80.0, reset=now_ts + 3600), week=None,
+                )
+                with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', t_state), \
+                        patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(t_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                        patch.object(u, 'fetch_teamai_usage', return_value=None), \
+                        patch.object(u, 'current_claude_accounts', return_value=[]), \
+                        patch.object(u, 'current_gemini_oauth', side_effect=gem_row), \
+                        patch.object(u, 'current_codex', return_value=None):
+                    res = u.local(read_cli=True, history_file=t_hist)
+            elif kind == 'codex-slots':
+                cx_row = lambda: u.cli_quota(dict(accountId='trigger-cx', rateLimits=dict(
+                    limitId='codex', planType='pro',
+                    primary=dict(windowDurationMins=300, usedPercent=20, resetsAt=int(now_ts + 3600)),
+                )), now_ts)
+                with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', t_state), \
+                        patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(t_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                        patch.object(u, 'fetch_teamai_usage', return_value=None), \
+                        patch.object(u, 'current_claude_accounts', return_value=[]), \
+                        patch.object(u, 'current_gemini_oauth', return_value=None), \
+                        patch.object(u, 'current_codex', side_effect=cx_row):
+                    res = u.local(read_cli=True, history_file=t_hist)
+            else:
+                res = run_local(t_state, t_salt, t_hist)
+            self.assertEqual(res.get('saltNotice'), dict(code='recreated', persistent=True), f'failed for {kind}')
+
+        # Zero observed accounts with salted (v1.3.2+) persistent files + missing hash-salt -> MUST report recreated
+        zero_obs_state = self.root / 'zero-obs-state'
+        zero_obs_state.mkdir(mode=0o700)
+        u.atomic(zero_obs_state / 'display-codes.json', {
+            'claude:' + 'e' * 64: dict(code='Z1Y2X3', generation='2' * 32, saltVersion=1),
+        })
+        zero_obs_salt = zero_obs_state / 'hash-salt'
+        zero_obs_hist = self.root / 'zero-obs-hist' / 'quota-history.json'
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', zero_obs_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(zero_obs_salt), 'CLAUDE_CONFIG_DIR': ''}):
+            zero_obs_res = u.local(read_cli=False, history_file=zero_obs_hist)
+        self.assertEqual(zero_obs_res.get('saltNotice'), dict(code='recreated', persistent=True))
+
+        # Mixed state (one legacy SHA-256 account + one v1.3.2 salted HMAC account, both observed) -> MUST report recreated
+        mixed_state = self.root / 'mixed-loss-state'
+        mixed_state.mkdir(mode=0o700)
+        mixed_salt = mixed_state / 'hash-salt'
+        mixed_hist = self.root / 'mixed-loss-hist' / 'quota-history.json'
+        leg_id = 'mix-leg-au:mix-leg-ou'
+        lost_id = 'mix-lost-au:mix-lost-ou'
+        old_lost_hmac = u.digest(lost_id, salt=b'\x99' * 32)
+        u.atomic(mixed_state / 'claude-slots.json', {u.legacy_digest(leg_id): 0, old_lost_hmac: 1})
+        u.atomic(mixed_state / 'display-codes.json', {
+            'claude:' + u.legacy_digest(leg_id): dict(code='M1A2B3', generation='3' * 32),
+            'claude:' + old_lost_hmac: dict(code='M2C3D4', generation='4' * 32, saltVersion=1),
+        })
+        mixed_team = dict(providers=dict(claude=dict(accounts=[
+            dict(id=leg_id, enabled=True, measuredAt=dt.datetime.now(dt.timezone.utc).isoformat().replace('+00:00', 'Z'),
+                 windows={'5h': dict(usage=0.20, resetsAt=s_res_iso)}),
+            dict(id=lost_id, enabled=True, measuredAt=dt.datetime.now(dt.timezone.utc).isoformat().replace('+00:00', 'Z'),
+                 windows={'5h': dict(usage=0.30, resetsAt=s_res_iso)}),
+        ])))
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', mixed_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(mixed_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'fetch_teamai_usage', return_value=mixed_team), \
+                patch.object(u, 'current_claude_accounts', return_value=[]), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            mixed_res = u.local(read_cli=True, history_file=mixed_hist)
+        self.assertEqual(mixed_res.get('saltNotice'), dict(code='recreated', persistent=True))
+
+        # 3. Current UID + valid 64-hex + loose permissions (0o644) -> auto-repaired to 0o600 keeping salt & code
+        keep_code = after_recreate['rows'][0]['code']
+        keep_gen = after_recreate['rows'][0]['generation']
+        fresh_salt.chmod(0o644)
+        repaired = run_local(fresh_state, fresh_salt, fresh_hist)
+        self.assertEqual(stat.S_IMODE(fresh_salt.stat().st_mode), 0o600)
+        self.assertEqual(fresh_salt.read_text(encoding='ascii'), new_salt_hex)
+        self.assertEqual(repaired.get('saltNotice'), dict(code='permissions_repaired', persistent=True))
+        self.assertEqual(repaired['rows'][0]['code'], keep_code)
+        self.assertEqual(repaired['rows'][0]['generation'], keep_gen)
+        # Next refresh clears the one-time repair notice
+        after_repair = run_local(fresh_state, fresh_salt, fresh_hist)
+        self.assertNotIn('saltNotice', after_repair)
+        self.assertEqual(after_repair['rows'][0]['code'], keep_code)
+
+        # If os.fchmod fails on loose permissions -> persistent=False, unsafe_permissions, stable code across 2 runs
+        fresh_salt.chmod(0o644)
+        display_before = (fresh_state / 'display-codes.json').read_text()
+        with patch.object(u.os, 'fchmod', side_effect=PermissionError('chmod denied')):
+            fchmod_run1 = run_local(fresh_state, fresh_salt, fresh_hist)
+            u._EPHEMERAL_SALT = None
+            fchmod_run2 = run_local(fresh_state, fresh_salt, fresh_hist)
+        self.assertEqual(fchmod_run1.get('saltNotice'), dict(code='unsafe_permissions', persistent=False))
+        self.assertEqual(fchmod_run2.get('saltNotice'), dict(code='unsafe_permissions', persistent=False))
+        self.assertEqual(fchmod_run1['rows'][0]['code'], fchmod_run2['rows'][0]['code'])
+        self.assertEqual(fchmod_run1['rows'][0]['generation'], fchmod_run2['rows'][0]['generation'])
+        self.assertEqual((fresh_state / 'display-codes.json').read_text(), display_before)
+        fresh_salt.chmod(0o600)
+
+        # 4a. Other UID owned salt file -> NEVER fchmod, disk untouched, stable code across 2 runs, unsafe_owner
+        uid_state = self.root / 'uid-state'
+        uid_state.mkdir(mode=0o700)
+        uid_salt = uid_state / 'hash-salt'
+        uid_salt.write_text('c' * 64)
+        uid_salt.chmod(0o644)
+        uid_hist = self.root / 'uid-hist' / 'quota-history.json'
+        real_fstat = os.fstat
+
+        def fake_other_uid_fstat(fd):
+            st = real_fstat(fd)
+            if st.st_ino == os.lstat(uid_salt).st_ino:
+                return SimpleNamespace(st_mode=st.st_mode, st_uid=os.geteuid() + 1, st_size=st.st_size)
+            return st
+
+        with patch.object(u.os, 'fstat', side_effect=fake_other_uid_fstat), \
+                patch.object(u.os, 'fchmod', wraps=os.fchmod) as spy_fchmod:
+            uid_r1 = run_local(uid_state, uid_salt, uid_hist)
+            u._EPHEMERAL_SALT = None
+            uid_r2 = run_local(uid_state, uid_salt, uid_hist)
+        self.assertEqual(uid_r1.get('saltNotice'), dict(code='unsafe_owner', persistent=False))
+        self.assertEqual(uid_r2.get('saltNotice'), dict(code='unsafe_owner', persistent=False))
+        self.assertEqual(uid_r1['rows'][0]['code'], uid_r2['rows'][0]['code'])
+        self.assertEqual(uid_r1['rows'][0]['generation'], uid_r2['rows'][0]['generation'])
+        self.assertEqual(stat.S_IMODE(uid_salt.stat().st_mode), 0o644)
+        spy_fchmod.assert_not_called()
+        self.assertFalse((uid_state / 'display-codes.json').exists())
+        self.assertFalse((uid_state / 'claude-slots.json').exists())
+        self.assertFalse(uid_hist.exists())
+
+        # 4b. Symlink salt file -> NEVER fchmod target, disk untouched, stable code across 2 runs, symlink
+        sym_state = self.root / 'sym-rec-state'
+        sym_state.mkdir(mode=0o700)
+        sym_target = self.root / 'sym-rec-target'
+        sym_target.write_text('d' * 64)
+        sym_target.chmod(0o644)
+        sym_salt = sym_state / 'hash-salt'
+        sym_salt.symlink_to(sym_target)
+        sym_hist = self.root / 'sym-rec-hist' / 'quota-history.json'
+        sym_r1 = run_local(sym_state, sym_salt, sym_hist)
+        u._EPHEMERAL_SALT = None
+        sym_r2 = run_local(sym_state, sym_salt, sym_hist)
+        self.assertEqual(sym_r1.get('saltNotice'), dict(code='symlink', persistent=False))
+        self.assertEqual(sym_r2.get('saltNotice'), dict(code='symlink', persistent=False))
+        self.assertEqual(sym_r1['rows'][0]['code'], sym_r2['rows'][0]['code'])
+        self.assertEqual(sym_r1['rows'][0]['generation'], sym_r2['rows'][0]['generation'])
+        self.assertEqual(stat.S_IMODE(sym_target.stat().st_mode), 0o644)
+        self.assertFalse((sym_state / 'display-codes.json').exists())
+        self.assertFalse(sym_hist.exists())
+
+        # 4c. Corrupt salt file -> NEVER overwritten/chmodded, disk untouched, stable code across 2 runs, corrupt
+        bad_state = self.root / 'corrupt-rec-state'
+        bad_state.mkdir(mode=0o700)
+        bad_salt = bad_state / 'hash-salt'
+        bad_salt.write_text('corrupted-not-hex')
+        bad_salt.chmod(0o644)
+        bad_hist = self.root / 'corrupt-rec-hist' / 'quota-history.json'
+        bad_r1 = run_local(bad_state, bad_salt, bad_hist)
+        u._EPHEMERAL_SALT = None
+        bad_r2 = run_local(bad_state, bad_salt, bad_hist)
+        self.assertEqual(bad_r1.get('saltNotice'), dict(code='corrupt', persistent=False))
+        self.assertEqual(bad_r2.get('saltNotice'), dict(code='corrupt', persistent=False))
+        self.assertEqual(bad_r1['rows'][0]['code'], bad_r2['rows'][0]['code'])
+        self.assertEqual(bad_r1['rows'][0]['generation'], bad_r2['rows'][0]['generation'])
+        self.assertEqual(bad_salt.read_text(), 'corrupted-not-hex')
+        self.assertEqual(stat.S_IMODE(bad_salt.stat().st_mode), 0o644)
+        self.assertFalse((bad_state / 'display-codes.json').exists())
+        self.assertFalse(bad_hist.exists())
+
+        # Explicit Swift session fallback_salt stays stable across runs and differs from another session salt
+        sess_a = bytes.fromhex('11' * 32)
+        sess_b = bytes.fromhex('22' * 32)
+        sr1 = run_local(bad_state, bad_salt, bad_hist, fallback_salt=sess_a)
+        sr2 = run_local(bad_state, bad_salt, bad_hist, fallback_salt=sess_a)
+        sr3 = run_local(bad_state, bad_salt, bad_hist, fallback_salt=sess_b)
+        self.assertEqual(sr1['rows'][0]['code'], sr2['rows'][0]['code'])
+        self.assertEqual(sr1['rows'][0]['generation'], sr2['rows'][0]['generation'])
+        self.assertNotEqual(sr1['rows'][0]['generation'], sr3['rows'][0]['generation'])
+
+        # Separate subprocess invocation with --fallback-salt-stdin on isolated HOME reports corrupt without writing
+        iso_home = self.root / 'iso-cli-home'
+        iso_state = iso_home / 'Library/Application Support/UsageBoard'
+        iso_state.mkdir(parents=True, mode=0o700)
+        iso_salt = iso_state / 'hash-salt'
+        iso_salt.write_text('bad-salt')
+        iso_salt.chmod(0o600)
+        env = dict(os.environ, HOME=str(iso_home), AIUSAGEBOARD_SALT_FILE=str(iso_salt),
+                   AIUSAGEBOARD_HISTORY_FILE=str(iso_home / 'hist.json'), CLAUDE_CONFIG_DIR='')
+        proc = subprocess.run(
+            [sys.executable, '-I', str(Path(u.__file__).resolve()), 'local', '--fallback-salt-stdin'],
+            input=('33' * 32 + '\n').encode('ascii'),
+            capture_output=True,
+            env=env,
+            timeout=15,
+            check=True,
+        )
+        cli_out = json.loads(proc.stdout.decode('utf-8'))
+        self.assertEqual(cli_out.get('saltNotice'), dict(code='corrupt', persistent=False))
+        self.assertFalse((iso_state / 'display-codes.json').exists())
+        self.assertFalse((iso_home / 'hist.json').exists())
+
+        # README must honestly describe local salt storage scope without overstating offline local resistance
+        readme_text = (Path(u.__file__).resolve().parent / 'README.md').read_text(encoding='utf-8')
+        self.assertNotIn('로컬 파일만으로 이메일 후보 대조를 할 수 없도록', readme_text)
+        self.assertIn('0700', readme_text)
+        self.assertIn('0600', readme_text)
+
+    def test_upgrade_salt_version_marker_and_no_false_recreated_notice(self):
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        now_ts = now_dt.timestamp()
+        s_res_dt = now_dt + dt.timedelta(hours=3)
+        w_res_dt = now_dt + dt.timedelta(days=4)
+        s_res = s_res_dt.timestamp()
+        w_res = w_res_dt.timestamp()
+        s_res_iso = s_res_dt.isoformat().replace('+00:00', 'Z')
+        w_res_iso = w_res_dt.isoformat().replace('+00:00', 'Z')
+
+        def make_team_payload(account_ids):
+            return dict(providers=dict(claude=dict(accounts=[
+                dict(
+                    id=aid,
+                    enabled=True,
+                    measuredAt=now_dt.isoformat().replace('+00:00', 'Z'),
+                    plan='default_claude_max_5x',
+                    windows={
+                        '5h': dict(usage=0.25, resetsAt=s_res_iso),
+                        '7d': dict(usage=0.20, resetsAt=w_res_iso),
+                    },
+                )
+                for aid in account_ids
+            ])))
+
+        def make_codex_fn(account_id):
+            def _fn():
+                return u.cli_quota(dict(accountId=account_id, rateLimits=dict(
+                    limitId='codex', planType='pro',
+                    primary=dict(windowDurationMins=300, usedPercent=30, resetsAt=int(s_res)),
+                    secondary=dict(windowDurationMins=10080, usedPercent=20, resetsAt=int(w_res)),
+                )), now_ts)
+            return _fn
+
+        # Scenario 1: <= v1.3.0 unsalted data -> v1.3.2 OFFLINE (0 accounts) first refresh -> ONLINE second refresh
+        s1_state = self.root / 'upg-s1-state'
+        s1_state.mkdir(mode=0o700)
+        s1_salt = s1_state / 'hash-salt'
+        s1_hist = self.root / 'upg-s1-hist' / 'quota-history.json'
+        c_a = 'upg-c-a:upg-o-a'
+        x_a = 'upg-cx-a'
+        leg_c_a = u.legacy_digest(c_a)
+        leg_x_a = u.legacy_digest(x_a)
+        u.atomic(s1_state / 'claude-slots.json', {leg_c_a: 0})
+        u.atomic(s1_state / 'codex-slots.json', {leg_x_a: 0})
+        u.atomic(s1_state / 'display-codes.json', {
+            'claude:' + leg_c_a: dict(code='A1B2C3', generation='aa' * 16),
+            'codex:' + leg_x_a: dict(code='X1Y2Z3', generation='bb' * 16),
+        })
+        u.atomic(s1_state / 'Menu/names.json', dict(
+            version=3, labels=[''] * 6, bindings=[''] * 6,
+            custom={'aa' * 16: '기존클로드', 'bb' * 16: '기존코덱스'},
+        ))
+        # Include both an expired (>8d) point and recent points to ensure pruning during offline run
+        # does not prematurely stamp saltVersion: 1 onto an unmigrated <= v1.3.0 history file.
+        u.save_quota_history(s1_hist, {
+            'claude:' + leg_c_a: [
+                dict(at=now_ts - 10 * 86400, s_rem=99.0, s_res=s_res - 10 * 86400),
+                dict(at=now_ts - 1200, s_rem=88.0, s_res=s_res, w_rem=90.0, w_res=w_res),
+            ],
+            'codex:' + leg_x_a: [
+                dict(at=now_ts - 1000, s_rem=81.0, s_res=s_res, w_rem=85.0, w_res=w_res),
+            ],
+        })
+
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', s1_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(s1_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'fetch_teamai_usage', return_value=None), \
+                patch.object(u, 'current_claude_accounts', return_value=[]), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            s1_offline = u.local(read_cli=True, history_file=s1_hist)
+        self.assertTrue(s1_salt.exists())
+        self.assertNotIn('saltNotice', s1_offline)
+        # Legacy entries and absence of saltVersion marker must be preserved after offline run
+        s1_reg_off = json.loads((s1_state / 'display-codes.json').read_text())
+        self.assertIn('claude:' + leg_c_a, s1_reg_off)
+        self.assertNotIn('saltVersion', s1_reg_off['claude:' + leg_c_a])
+        s1_hist_doc_off = json.loads(s1_hist.read_text())
+        self.assertNotIn('saltVersion', s1_hist_doc_off)
+        self.assertIn('claude:' + leg_c_a, s1_hist_doc_off['accounts'])
+
+        # Second refresh online: seamlessly migrates all legacy slots, codes, generations (aliases), history
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', s1_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(s1_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'fetch_teamai_usage', return_value=make_team_payload([c_a])), \
+                patch.object(u, 'current_claude_accounts', return_value=[]), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', side_effect=make_codex_fn(x_a)):
+            s1_online = u.local(read_cli=True, history_file=s1_hist)
+        self.assertNotIn('saltNotice', s1_online)
+        self.assertEqual(s1_online['rows'][0]['code'], 'A1B2C3')
+        self.assertEqual(s1_online['rows'][0]['generation'], 'aa' * 16)
+        self.assertEqual([p['rem'] for p in s1_online['rows'][0]['shortHistory']], [88.0, 75.0])
+        self.assertEqual(s1_online['codex'][0]['slot'], 0)
+        self.assertEqual(s1_online['codex'][0]['code'], 'X1Y2Z3')
+        self.assertEqual(s1_online['codex'][0]['generation'], 'bb' * 16)
+        self.assertEqual([p['rem'] for p in s1_online['codex'][0]['shortHistory']], [81.0, 70.0])
+        s1_salt_bytes, _ = u.load_or_create_salt(salt_file=s1_salt)
+        s1_reg_on = json.loads((s1_state / 'display-codes.json').read_text())
+        self.assertEqual(s1_reg_on['claude:' + u.digest(c_a, salt=s1_salt_bytes)].get('saltVersion'), 1)
+        self.assertEqual(json.loads(s1_hist.read_text()).get('saltVersion'), 1)
+
+        # Scenario 2: <= v1.3.0 unsalted data (Account A) -> v1.3.2 upgrade observing Account A + new Account B
+        s2_state = self.root / 'upg-s2-state'
+        s2_state.mkdir(mode=0o700)
+        s2_salt = s2_state / 'hash-salt'
+        s2_hist = self.root / 'upg-s2-hist' / 'quota-history.json'
+        c_old = 'upg-s2-old:org-1'
+        c_new = 'upg-s2-new:org-2'
+        leg_old = u.legacy_digest(c_old)
+        u.atomic(s2_state / 'claude-slots.json', {leg_old: 0})
+        u.atomic(s2_state / 'display-codes.json', {
+            'claude:' + leg_old: dict(code='C1D2E3', generation='cc' * 16),
+        })
+        u.save_quota_history(s2_hist, {
+            'claude:' + leg_old: [dict(at=now_ts - 900, s_rem=91.0, s_res=s_res)],
+        })
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', s2_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(s2_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'fetch_teamai_usage', return_value=make_team_payload([c_old, c_new])), \
+                patch.object(u, 'current_claude_accounts', return_value=[]), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            s2_res = u.local(read_cli=True, history_file=s2_hist)
+        self.assertNotIn('saltNotice', s2_res)
+        self.assertEqual(len(s2_res['rows']), 2)
+        self.assertEqual(s2_res['rows'][0]['code'], 'C1D2E3')
+        self.assertEqual(s2_res['rows'][0]['generation'], 'cc' * 16)
+        self.assertEqual([p['rem'] for p in s2_res['rows'][0]['shortHistory']], [91.0, 75.0])
+        self.assertNotEqual(s2_res['rows'][1]['code'], 'C1D2E3')
+        self.assertNotEqual(s2_res['rows'][1]['generation'], 'cc' * 16)
+
+        # Scenario 3: <= v1.3.0 unsalted data (Claude only) -> v1.3.2 upgrade with Claude offline & new Codex online
+        s3_state = self.root / 'upg-s3-state'
+        s3_state.mkdir(mode=0o700)
+        s3_salt = s3_state / 'hash-salt'
+        s3_hist = self.root / 'upg-s3-hist' / 'quota-history.json'
+        c_only = 'upg-s3-c:org-3'
+        leg_c_only = u.legacy_digest(c_only)
+        u.atomic(s3_state / 'claude-slots.json', {leg_c_only: 0})
+        u.atomic(s3_state / 'display-codes.json', {
+            'claude:' + leg_c_only: dict(code='F1G2H3', generation='dd' * 16),
+        })
+        u.save_quota_history(s3_hist, {
+            'claude:' + leg_c_only: [dict(at=now_ts - 800, s_rem=84.0, s_res=s_res)],
+        })
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', s3_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(s3_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'fetch_teamai_usage', return_value=None), \
+                patch.object(u, 'current_claude_accounts', return_value=[]), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', side_effect=make_codex_fn('upg-s3-cx')):
+            s3_first = u.local(read_cli=True, history_file=s3_hist)
+        self.assertNotIn('saltNotice', s3_first)
+        self.assertEqual(len(s3_first['codex']), 1)
+        # Legacy Claude data remains intact on disk
+        self.assertIn(leg_c_only, json.loads((s3_state / 'claude-slots.json').read_text()))
+        self.assertIn('claude:' + leg_c_only, json.loads((s3_state / 'display-codes.json').read_text()))
+        s3_hist_mid, _ = u.load_quota_history(s3_hist)
+        self.assertIn('claude:' + leg_c_only, s3_hist_mid)
+        # When Claude comes back online next refresh, it migrates losslessly with no saltNotice
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', s3_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(s3_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'fetch_teamai_usage', return_value=make_team_payload([c_only])), \
+                patch.object(u, 'current_claude_accounts', return_value=[]), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', side_effect=make_codex_fn('upg-s3-cx')):
+            s3_second = u.local(read_cli=True, history_file=s3_hist)
+        self.assertNotIn('saltNotice', s3_second)
+        self.assertEqual(s3_second['rows'][0]['code'], 'F1G2H3')
+        self.assertEqual(s3_second['rows'][0]['generation'], 'dd' * 16)
+        self.assertEqual([p['rem'] for p in s3_second['rows'][0]['shortHistory']], [84.0, 75.0])
+
+        # Scenario 4: v1.3.1 salted data (no saltVersion marker) -> hash-salt deleted -> online rerun emits recreated
+        s4_state = self.root / 'upg-s4-state'
+        s4_state.mkdir(mode=0o700)
+        s4_salt = s4_state / 'hash-salt'
+        s4_hist = self.root / 'upg-s4-hist' / 'quota-history.json'
+        c_v131 = 'upg-s4-c:org-4'
+        v131_salt = bytes.fromhex('55' * 32)
+        v131_hmac = u.digest(c_v131, salt=v131_salt)
+        u.atomic(s4_state / 'claude-slots.json', {v131_hmac: 0})
+        u.atomic(s4_state / 'display-codes.json', {
+            'claude:' + v131_hmac: dict(code='J1K2L3', generation='ee' * 16),
+        })
+        u.save_quota_history(s4_hist, {
+            'claude:' + v131_hmac: [dict(at=now_ts - 600, s_rem=77.0, s_res=s_res)],
+        })
+        # Also verify healthy v1.3.1 -> v1.3.2 upgrade first (with hash-salt present) keeps data & stamps saltVersion: 1
+        s4_healthy_state = self.root / 'upg-s4-healthy'
+        s4_healthy_state.mkdir(mode=0o700)
+        s4_healthy_salt = s4_healthy_state / 'hash-salt'
+        s4_healthy_salt.write_text(v131_salt.hex(), encoding='ascii')
+        s4_healthy_salt.chmod(0o600)
+        s4_healthy_hist = self.root / 'upg-s4-healthy-hist' / 'quota-history.json'
+        u.atomic(s4_healthy_state / 'claude-slots.json', {v131_hmac: 0})
+        u.atomic(s4_healthy_state / 'display-codes.json', {
+            'claude:' + v131_hmac: dict(code='J1K2L3', generation='ee' * 16),
+        })
+        # Debounced (<60s identical) point verifies saltVersion: 1 is stamped even when no new point is appended
+        u.save_quota_history(s4_healthy_hist, {
+            'claude:' + v131_hmac: [dict(at=now_ts - 10, s_rem=75.0, s_res=s_res, w_rem=80.0, w_res=w_res)],
+        })
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', s4_healthy_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(s4_healthy_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'fetch_teamai_usage', return_value=make_team_payload([c_v131])), \
+                patch.object(u, 'current_claude_accounts', return_value=[]), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            s4_healthy_res = u.local(read_cli=True, history_file=s4_healthy_hist)
+        self.assertNotIn('saltNotice', s4_healthy_res)
+        self.assertEqual(s4_healthy_res['rows'][0]['code'], 'J1K2L3')
+        self.assertEqual(s4_healthy_res['rows'][0]['generation'], 'ee' * 16)
+        self.assertEqual(
+            json.loads((s4_healthy_state / 'display-codes.json').read_text())['claude:' + v131_hmac].get('saltVersion'),
+            1,
+        )
+        self.assertEqual(json.loads(s4_healthy_hist.read_text()).get('saltVersion'), 1)
+
+        # Now test deleted hash-salt on unmarked v1.3.1 store -> online rerun MUST emit recreated
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', s4_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(s4_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'fetch_teamai_usage', return_value=make_team_payload([c_v131])), \
+                patch.object(u, 'current_claude_accounts', return_value=[]), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            s4_lost = u.local(read_cli=True, history_file=s4_hist)
+        self.assertEqual(s4_lost.get('saltNotice'), dict(code='recreated', persistent=True))
+
+        # Scenario 5: v1.3.2 salted data (saltVersion: 1) -> hash-salt deleted -> BOTH offline (0 accounts) & online emit recreated
+        for mode in ('offline', 'online'):
+            s5_state = self.root / f'upg-s5-{mode}'
+            s5_state.mkdir(mode=0o700)
+            s5_salt = s5_state / 'hash-salt'
+            s5_hist = self.root / f'upg-s5-{mode}-hist' / 'quota-history.json'
+            with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', s5_state), \
+                    patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(s5_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                    patch.object(u, 'fetch_teamai_usage', return_value=make_team_payload([c_v131])), \
+                    patch.object(u, 'current_claude_accounts', return_value=[]), \
+                    patch.object(u, 'current_gemini_oauth', return_value=None), \
+                    patch.object(u, 'current_codex', return_value=None):
+                init_res = u.local(read_cli=True, history_file=s5_hist)
+            self.assertNotIn('saltNotice', init_res)
+            s5_salt.unlink()
+            payload_after = None if mode == 'offline' else make_team_payload([c_v131])
+            with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', s5_state), \
+                    patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(s5_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                    patch.object(u, 'fetch_teamai_usage', return_value=payload_after), \
+                    patch.object(u, 'current_claude_accounts', return_value=[]), \
+                    patch.object(u, 'current_gemini_oauth', return_value=None), \
+                    patch.object(u, 'current_codex', return_value=None):
+                lost_res = u.local(read_cli=True, history_file=s5_hist)
+            self.assertEqual(lost_res.get('saltNotice'), dict(code='recreated', persistent=True), f'failed for {mode}')
+
+        # Also verify history-only saltVersion: 1 triggers recreated even when offline and display-codes.json is absent
+        s5_hist_only_state = self.root / 'upg-s5-hist-only'
+        s5_hist_only_state.mkdir(mode=0o700)
+        s5_hist_only_salt = s5_hist_only_state / 'hash-salt'
+        s5_hist_only_file = self.root / 'upg-s5-hist-only-file' / 'quota-history.json'
+        u.save_quota_history(
+            s5_hist_only_file,
+            {'claude:' + 'f' * 64: [dict(at=now_ts - 60, s_rem=60.0)]},
+            salt_version=u.SALT_VERSION,
+        )
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', s5_hist_only_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(s5_hist_only_salt), 'CLAUDE_CONFIG_DIR': ''}):
+            s5_hist_only_res = u.local(read_cli=False, history_file=s5_hist_only_file)
+        self.assertEqual(s5_hist_only_res.get('saltNotice'), dict(code='recreated', persistent=True))
+
+    def test_unsalted_literal_gemini_models_excluded_from_salt_tracking(self):
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        now_ts = now_dt.timestamp()
+        s_res_dt = now_dt + dt.timedelta(hours=3)
+        w_res_dt = now_dt + dt.timedelta(days=4)
+        s_res = s_res_dt.timestamp()
+        w_res = w_res_dt.timestamp()
+        now_iso = now_dt.isoformat().replace('+00:00', 'Z')
+        s_res_iso = s_res_dt.isoformat().replace('+00:00', 'Z')
+        w_res_iso = w_res_dt.isoformat().replace('+00:00', 'Z')
+
+        def teamai_payload(claude_ids=(), *, include_gemini=True):
+            providers = {}
+            if claude_ids:
+                providers['claude'] = dict(accounts=[
+                    dict(
+                        id=cid,
+                        enabled=True,
+                        measuredAt=now_iso,
+                        plan='default_claude_max_5x',
+                        windows={
+                            '5h': dict(usage=0.25, resetsAt=s_res_iso),
+                            '7d': dict(usage=0.20, resetsAt=w_res_iso),
+                        },
+                    )
+                    for cid in claude_ids
+                ])
+            if include_gemini:
+                providers['gemini'] = dict(
+                    measuredAt=now_iso,
+                    plan='AI Pro',
+                    groups=[dict(
+                        name='Gemini Models',
+                        windows={
+                            '5h': dict(usage=0.15, resetsAt=s_res_iso),
+                            'weekly': dict(usage=0.30, resetsAt=w_res_iso),
+                        },
+                    )],
+                )
+            return dict(providers=providers)
+
+        # 1a. <= v1.3.0 store with ONLY gemini:models -> upgrade emits NO saltNotice & does NOT stamp saltVersion
+        gm_only_state = self.root / 'gm-only-state'
+        gm_only_state.mkdir(mode=0o700)
+        gm_only_salt = gm_only_state / 'hash-salt'
+        gm_only_hist = self.root / 'gm-only-hist' / 'quota-history.json'
+        u.atomic(gm_only_state / 'gemini-slots.json', {'models': 0})
+        u.atomic(gm_only_state / 'display-codes.json', {
+            'gemini:models': dict(code='G1M2N3', generation='1a' * 16),
+        })
+        u.save_quota_history(gm_only_hist, {
+            'gemini:models': [dict(at=now_ts - 900, s_rem=92.0, s_res=s_res, w_rem=80.0, w_res=w_res)],
+        })
+
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', gm_only_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(gm_only_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'fetch_teamai_usage', return_value=teamai_payload()), \
+                patch.object(u, 'current_claude_accounts', return_value=[]), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            gm_only_res = u.local(read_cli=True, history_file=gm_only_hist)
+        self.assertNotIn('saltNotice', gm_only_res)
+        self.assertEqual(len(gm_only_res['rows']), 1)
+        self.assertEqual(gm_only_res['rows'][0]['code'], 'G1M2N3')
+        self.assertEqual(gm_only_res['rows'][0]['generation'], '1a' * 16)
+        self.assertEqual([p['rem'] for p in gm_only_res['rows'][0]['shortHistory']], [92.0, 85.0])
+        gm_only_reg = json.loads((gm_only_state / 'display-codes.json').read_text())
+        self.assertEqual(gm_only_reg, {'gemini:models': dict(code='G1M2N3', generation='1a' * 16)})
+        self.assertNotIn('saltVersion', json.loads(gm_only_hist.read_text()))
+
+        # 2. Deleting hash-salt on a gemini:models-only store MUST NOT trigger false recreated notice
+        gm_only_salt.unlink()
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', gm_only_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(gm_only_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'fetch_teamai_usage', return_value=teamai_payload()), \
+                patch.object(u, 'current_claude_accounts', return_value=[]), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            gm_after_unlink = u.local(read_cli=True, history_file=gm_only_hist)
+        self.assertNotIn('saltNotice', gm_after_unlink)
+        self.assertEqual(gm_after_unlink['rows'][0]['code'], 'G1M2N3')
+        self.assertEqual(gm_after_unlink['rows'][0]['generation'], '1a' * 16)
+        self.assertEqual([p['rem'] for p in gm_after_unlink['rows'][0]['shortHistory']], [92.0, 85.0])
+
+        # 1b. <= v1.3.0 store with Claude + gemini:models -> Claude offline & only gemini:models observed on upgrade
+        gm_claude_state = self.root / 'gm-claude-off-state'
+        gm_claude_state.mkdir(mode=0o700)
+        gm_claude_salt = gm_claude_state / 'hash-salt'
+        gm_claude_hist = self.root / 'gm-claude-off-hist' / 'quota-history.json'
+        c_id = 'gm-mix-c:gm-mix-o'
+        leg_c = u.legacy_digest(c_id)
+        u.atomic(gm_claude_state / 'claude-slots.json', {leg_c: 0})
+        u.atomic(gm_claude_state / 'gemini-slots.json', {'models': 0})
+        u.atomic(gm_claude_state / 'display-codes.json', {
+            'claude:' + leg_c: dict(code='C4D5E6', generation='2b' * 16),
+            'gemini:models': dict(code='G4H5J6', generation='3c' * 16),
+        })
+        u.save_quota_history(gm_claude_hist, {
+            'claude:' + leg_c: [dict(at=now_ts - 1200, s_rem=88.0, s_res=s_res)],
+            'gemini:models': [dict(at=now_ts - 900, s_rem=90.0, s_res=s_res)],
+        })
+
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', gm_claude_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(gm_claude_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'fetch_teamai_usage', return_value=teamai_payload()), \
+                patch.object(u, 'current_claude_accounts', return_value=[]), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            gm_off_res = u.local(read_cli=True, history_file=gm_claude_hist)
+        self.assertNotIn('saltNotice', gm_off_res)
+        self.assertEqual(gm_off_res['rows'][0]['code'], 'G4H5J6')
+        self.assertEqual(gm_off_res['rows'][0]['generation'], '3c' * 16)
+        # Neither gemini:models nor unmigrated <= v1.3.0 quota-history should be prematurely marked saltVersion=1
+        reg_mid = json.loads((gm_claude_state / 'display-codes.json').read_text())
+        self.assertNotIn('saltVersion', reg_mid['gemini:models'])
+        self.assertNotIn('saltVersion', reg_mid['claude:' + leg_c])
+        self.assertNotIn('saltVersion', json.loads(gm_claude_hist.read_text()))
+
+        # 3. Next run with Claude online + gemini:models -> Claude migrates & gets saltVersion=1, gemini:models stays unmarked;
+        # deleting hash-salt afterwards MUST emit recreated (even if only gemini:models is observed next)
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', gm_claude_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(gm_claude_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'fetch_teamai_usage', return_value=teamai_payload([c_id])), \
+                patch.object(u, 'current_claude_accounts', return_value=[]), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            gm_on_res = u.local(read_cli=True, history_file=gm_claude_hist)
+        self.assertNotIn('saltNotice', gm_on_res)
+        claude_row = next(r for r in gm_on_res['rows'] if r['service'] == 'Claude')
+        self.assertEqual(claude_row['code'], 'C4D5E6')
+        self.assertEqual(claude_row['generation'], '2b' * 16)
+        self.assertEqual([p['rem'] for p in claude_row['shortHistory']], [88.0, 75.0])
+        salt_bytes, _ = u.load_or_create_salt(salt_file=gm_claude_salt)
+        reg_on = json.loads((gm_claude_state / 'display-codes.json').read_text())
+        self.assertEqual(reg_on['claude:' + u.digest(c_id, salt=salt_bytes)].get('saltVersion'), 1)
+        self.assertNotIn('saltVersion', reg_on['gemini:models'])
+        self.assertEqual(json.loads(gm_claude_hist.read_text()).get('saltVersion'), 1)
+
+        gm_claude_salt.unlink()
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', gm_claude_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(gm_claude_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'fetch_teamai_usage', return_value=teamai_payload()), \
+                patch.object(u, 'current_claude_accounts', return_value=[]), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            gm_lost_res = u.local(read_cli=True, history_file=gm_claude_hist)
+        self.assertEqual(gm_lost_res.get('saltNotice'), dict(code='recreated', persistent=True))
 
 
 if __name__ == '__main__':

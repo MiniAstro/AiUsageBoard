@@ -104,6 +104,12 @@ struct ShadcnTheme {
     var secondaryHex: UInt32 { isDark ? 0x18181B : 0xF4F4F5 }
     var secondaryForegroundHex: UInt32 { isDark ? 0xFAFAFA : 0x18181B }
     var destructiveHex: UInt32 { 0xEF4444 }
+    var destructiveSoftHex: UInt32 { isDark ? 0x3B1618 : 0xFEF2F2 }
+    var destructiveForegroundHex: UInt32 { isDark ? 0xFCA5A5 : 0xB91C1C }
+    var warningSoftHex: UInt32 { isDark ? 0x2E2208 : 0xFFFBEB }
+    var warningForegroundHex: UInt32 { isDark ? 0xFCD34D : 0xB45309 }
+    var infoSoftHex: UInt32 { isDark ? 0x172554 : 0xEFF6FF }
+    var infoForegroundHex: UInt32 { isDark ? 0x93C5FD : 0x1D4ED8 }
 
     var background: Color { Color(hex: backgroundHex) }
     var card: Color { Color(hex: cardHex) }
@@ -116,9 +122,14 @@ struct ShadcnTheme {
     var secondary: Color { Color(hex: secondaryHex) }
     var secondaryForeground: Color { Color(hex: secondaryForegroundHex) }
     var destructive: Color { Color(hex: destructiveHex) }
-    var destructiveSoft: Color { Color(hex: isDark ? 0x3B1618 : 0xFEF2F2) }
-    var destructiveForeground: Color { Color(hex: isDark ? 0xFCA5A5 : 0xDC2626) }
+    var destructiveSoft: Color { Color(hex: destructiveSoftHex) }
+    var destructiveForeground: Color { Color(hex: destructiveForegroundHex) }
     var warning: Color { Color(hex: isDark ? 0xF59E0B : 0xD97706) }
+    var warningSoft: Color { Color(hex: warningSoftHex) }
+    var warningForeground: Color { Color(hex: warningForegroundHex) }
+    var info: Color { Color(hex: isDark ? 0x60A5FA : 0x2563EB) }
+    var infoSoft: Color { Color(hex: infoSoftHex) }
+    var infoForeground: Color { Color(hex: infoForegroundHex) }
     var success: Color { Color(hex: isDark ? 0x34D399 : 0x059669) }
 
     var heatmap: [Color] {
@@ -537,6 +548,121 @@ struct Money: Codable {
         return currency.amount(amount)
     }
 }
+enum SaltNoticeCode: String, Codable, Equatable {
+    case recreated
+    case permissionsRepaired = "permissions_repaired"
+    case unsafePermissions = "unsafe_permissions"
+    case corrupt
+    case unsafeOwner = "unsafe_owner"
+    case symlink
+    case unreadable
+    case unknown
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = SaltNoticeCode(rawValue: raw) ?? .unknown
+    }
+}
+
+enum SaltNoticeSeverity: Equatable {
+    case info
+    case warning
+    case error
+}
+
+struct SaltNotice: Codable, Equatable {
+    let code: SaltNoticeCode
+    let persistent: Bool
+
+    var severity: SaltNoticeSeverity {
+        switch code {
+        case .permissionsRepaired: .info
+        case .recreated: .warning
+        case .unsafePermissions, .corrupt, .unsafeOwner, .symlink, .unreadable, .unknown:
+            persistent ? .warning : .error
+        }
+    }
+
+    var isDismissible: Bool {
+        persistent
+    }
+
+    var persistencePaused: Bool {
+        !persistent
+    }
+
+    var symbol: String {
+        switch severity {
+        case .info: "checkmark.shield.fill"
+        case .warning: "exclamationmark.triangle.fill"
+        case .error: "xmark.shield.fill"
+        }
+    }
+
+    var title: String {
+        switch code {
+        case .recreated:
+            "기기 식별 키(hash-salt)를 새로 생성했습니다"
+        case .permissionsRepaired:
+            "hash-salt 파일 권한을 0600으로 복구했습니다"
+        case .unsafePermissions:
+            "hash-salt 파일 권한을 복구할 수 없습니다"
+        case .corrupt:
+            "hash-salt 파일이 손상되었습니다"
+        case .unsafeOwner:
+            "hash-salt 파일 소유자가 올바르지 않습니다"
+        case .symlink:
+            "hash-salt 파일 경로가 안전하지 않습니다"
+        case .unreadable:
+            "hash-salt 파일을 읽거나 만들 수 없습니다"
+        case .unknown:
+            "hash-salt 상태를 확인하세요"
+        }
+    }
+
+    var detail: String {
+        switch code {
+        case .recreated:
+            "기존 hash-salt가 없어 새 키로 전환했습니다. 기존 이력·기본 코드가 초기화되었으며, 계정 설정에서 기존 별칭을 다시 입력할 수 있습니다."
+        case .permissionsRepaired:
+            "권한이 느슨했던 기존 hash-salt를 0600으로 자동 복구해 기존 계정 코드와 이력을 그대로 유지했습니다."
+        case .unsafePermissions:
+            "hash-salt 파일 권한 문제가 있어 이력·별칭 저장이 일시 중단되었습니다. 파일 권한을 0600으로 변경한 뒤 새로고침하세요."
+        case .corrupt:
+            "hash-salt 파일이 손상되어 이력·별칭 저장이 일시 중단되었습니다. 손상된 파일을 삭제한 뒤 새로고침하면 새 키로 복구됩니다."
+        case .unsafeOwner:
+            "현재 사용자 소유가 아닌 hash-salt 파일이 감지되어 이력·별칭 저장이 일시 중단되었습니다. 파일 소유자와 권한(0600)을 확인하세요."
+        case .symlink:
+            "심볼릭 링크 또는 안전하지 않은 경로가 감지되어 이력·별칭 저장이 일시 중단되었습니다. 일반 파일 경로로 복구한 뒤 새로고침하세요."
+        case .unreadable:
+            "hash-salt 파일에 접근할 수 없어 이력·별칭 저장이 일시 중단되었습니다. 데이터 폴더 권한(0700)과 디스크 상태를 확인하세요."
+        case .unknown:
+            persistencePaused
+                ? "hash-salt 상태 이상으로 이력·별칭 저장이 일시 중단되었습니다. 파일 상태를 확인한 뒤 새로고침하세요."
+                : "hash-salt 상태가 변경되었습니다."
+        }
+    }
+}
+
+struct SaltNoticeState: Equatable {
+    private(set) var active: SaltNotice? = nil
+
+    mutating func apply(_ incoming: SaltNotice?) {
+        if let incoming {
+            active = incoming
+        } else if active?.persistencePaused == true {
+            active = nil
+        }
+    }
+
+    mutating func dismiss() {
+        if active?.isDismissible == true {
+            active = nil
+        }
+    }
+}
+
 struct Snapshot: Codable {
     let local: Money
     let codex: [Row]
@@ -544,6 +670,7 @@ struct Snapshot: Codable {
     var claude: ServiceSummary? = nil
     var codexSummary: ServiceSummary? = nil
     var sessions: [SessionRecord]? = nil
+    var saltNotice: SaltNotice? = nil
     static var url: URL? {
         Currency.directory?.appendingPathComponent("summary.json")
     }
@@ -554,12 +681,17 @@ struct Snapshot: Codable {
         guard let url, let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(Self.self, from: data)
     }
+    static func persistCache(_ data: Data, for snapshot: Snapshot, to url: URL? = Snapshot.url) {
+        guard snapshot.saltNotice?.persistencePaused != true, let url else { return }
+        try? data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
 }
 
 extension Snapshot {
     func withoutCLI() -> Snapshot {
         Snapshot(local: local, codex: codex.filter { $0.cliSnapshot != true }, rows: rows,
-                 claude: claude, codexSummary: codexSummary, sessions: sessions)
+                 claude: claude, codexSummary: codexSummary, sessions: sessions, saltNotice: saltNotice)
     }
     var accountRows: [Row?] {
         #if BETA
@@ -594,6 +726,89 @@ extension Snapshot {
     }
 }
 
+struct AccountListLayout: Equatable {
+    static let defaultVisibleScreenHeight: CGFloat = 1440
+    static let nonListChromeHeight: CGFloat = 442
+    static let popoverScreenMargin: CGFloat = 34
+    static let saltNoticeBannerHeight: CGFloat = 72
+    static let betaOnboardingBannerHeight: CGFloat = 120
+    static let betaSummaryHeaderHeight: CGFloat = 30
+    static let betaSummaryRowHeight: CGFloat = 45
+    static let betaRowVerticalPaddingDelta: CGFloat = 2
+    static let forecastRowHeight: CGFloat = 55
+    static let compactRowHeight: CGFloat = 39
+    static let profileRowHeight: CGFloat = 28
+    static let expandedDrawerHeight: CGFloat = 190
+    static let minScrollHeight: CGFloat = 120
+    static let absoluteMinScrollHeight: CGFloat = 60
+
+    let maxListHeight: CGFloat
+    let estimatedContentHeight: CGFloat
+    let shouldScroll: Bool
+
+    var scrollViewportHeight: CGFloat? {
+        shouldScroll ? maxListHeight : nil
+    }
+
+    static func availableListHeight(
+        visibleScreenHeight: CGFloat?,
+        hasSaltNotice: Bool = false,
+        extraChromeHeight: CGFloat = 0
+    ) -> CGFloat {
+        let screenHeight: CGFloat
+        if let height = visibleScreenHeight, height.isFinite, height > 0 {
+            screenHeight = height
+        } else {
+            screenHeight = defaultVisibleScreenHeight
+        }
+        let extra = (extraChromeHeight.isFinite && extraChromeHeight > 0) ? extraChromeHeight : 0
+        let reserved = nonListChromeHeight
+            + popoverScreenMargin
+            + (hasSaltNotice ? saltNoticeBannerHeight : 0)
+            + extra
+        let available = (screenHeight - reserved).rounded(.down)
+        if available < minScrollHeight {
+            return max(absoluteMinScrollHeight, available)
+        }
+        return available
+    }
+
+    static func resolve(
+        accountCount: Int,
+        forecastRowCount: Int? = nil,
+        profileCount: Int = 0,
+        hasExpandedDrawer: Bool = false,
+        visibleScreenHeight: CGFloat?,
+        hasSaltNotice: Bool = false,
+        extraChromeHeight: CGFloat = 0,
+        rowExtraHeight: CGFloat = 0
+    ) -> AccountListLayout {
+        let accounts = max(0, accountCount)
+        let forecastRows = min(accounts, max(0, forecastRowCount ?? accounts))
+        let compactRows = accounts - forecastRows
+        let profiles = max(0, profileCount)
+        let extraPerRow = (rowExtraHeight.isFinite && rowExtraHeight > 0) ? rowExtraHeight : 0
+        let drawer = (hasExpandedDrawer && accounts > 0) ? expandedDrawerHeight : 0
+
+        let contentHeight =
+            CGFloat(forecastRows) * (forecastRowHeight + extraPerRow)
+            + CGFloat(compactRows) * (compactRowHeight + extraPerRow)
+            + CGFloat(profiles) * profileRowHeight
+            + drawer
+
+        let maxHeight = availableListHeight(
+            visibleScreenHeight: visibleScreenHeight,
+            hasSaltNotice: hasSaltNotice,
+            extraChromeHeight: extraChromeHeight
+        )
+        return AccountListLayout(
+            maxListHeight: maxHeight,
+            estimatedContentHeight: contentHeight,
+            shouldScroll: contentHeight > maxHeight
+        )
+    }
+}
+
 struct Board: View {
     let snapshot: Snapshot?
     let now: Double
@@ -603,6 +818,10 @@ struct Board: View {
     var plansReady = false
     var themeMode: ThemeMode = .system
     var onThemeChange: ((ThemeMode) -> Void)? = nil
+    var saltNotice: SaltNotice? = nil
+    var onDismissSaltNotice: (() -> Void)? = nil
+    var availableScreenHeight: CGFloat? = nil
+    var hasOnboardingBanner: Bool = false
     var toggle: () -> Void = {}
     @Environment(\.colorScheme) private var colorScheme
     @State private var activeTab: BoardTab = .summary
@@ -668,7 +887,69 @@ struct Board: View {
         if let gen = row?.generation, !gen.isEmpty { return gen }
         return "row:\(i)"
     }
+    private func rowForecasts(_ row: Row?) -> (short: BurnForecast?, week: BurnForecast?) {
+        let shortForecast = BurnForecast.compute(
+            limit: row?.short, window: .fiveHour, measuredAt: row?.at, now: now, history: row?.shortHistory
+        )
+        let weekForecast = BurnForecast.compute(
+            limit: row?.week, window: .weekly, measuredAt: row?.at, now: now, history: row?.weekHistory
+        )
+        return (shortForecast, weekForecast)
+    }
+    private func accountListExtraChromeHeight() -> CGFloat {
+        #if BETA
+        let hasClaude = snapshot?.claude?.connected == true
+        let hasCodexSummary = snapshot?.codexSummary?.connected == true
+        let hasCodexQuotas = !rows.isEmpty
+        let hasSummarySection = hasClaude || (hasCodexSummary && !hasCodexQuotas)
+        let summaryRowCount = (hasClaude ? 1 : 0) + (!hasCodexQuotas && hasCodexSummary ? 1 : 0)
+        var extra: CGFloat = hasOnboardingBanner ? AccountListLayout.betaOnboardingBannerHeight : 0
+        if hasSummarySection {
+            if hasCodexQuotas {
+                extra += AccountListLayout.betaSummaryHeaderHeight
+            }
+            extra += CGFloat(summaryRowCount) * AccountListLayout.betaSummaryRowHeight
+        }
+        return extra
+        #else
+        return 0
+        #endif
+    }
+    private func accountListRowExtraHeight() -> CGFloat {
+        #if BETA
+        return AccountListLayout.betaRowVerticalPaddingDelta
+        #else
+        return 0
+        #endif
+    }
+    func resolvedAccountListLayout(expandedRowID targetExpandedID: String? = nil) -> AccountListLayout {
+        let entries = snapshot?.visibleIndices ?? []
+        var forecastRowCount = 0
+        var hasActiveExpanded = false
+        for i in entries {
+            let row = rows[i]
+            let forecasts = rowForecasts(row)
+            let hasForecast = forecasts.short != nil || forecasts.week != nil
+            if hasForecast {
+                forecastRowCount += 1
+                if let targetExpandedID, rowKey(i, row: row) == targetExpandedID {
+                    hasActiveExpanded = true
+                }
+            }
+        }
+        return AccountListLayout.resolve(
+            accountCount: entries.count,
+            forecastRowCount: forecastRowCount,
+            profileCount: plans.profiles.count,
+            hasExpandedDrawer: hasActiveExpanded,
+            visibleScreenHeight: availableScreenHeight,
+            hasSaltNotice: displayedSaltNotice != nil,
+            extraChromeHeight: accountListExtraChromeHeight(),
+            rowExtraHeight: accountListRowExtraHeight()
+        )
+    }
     private func toggleExpanded(_ key: String, shortForecast: BurnForecast?, weekForecast: BurnForecast?) {
+        hoveredRowID = nil
         if expandedRowID == key {
             expandedRowID = nil
             return
@@ -771,15 +1052,13 @@ struct Board: View {
         titleText: String,
         sourceText: String,
         planText: String?,
-        verticalPadding: CGFloat
+        verticalPadding: CGFloat,
+        precomputedForecasts: (short: BurnForecast?, week: BurnForecast?)? = nil
     ) -> some View {
         let key = rowKey(i, row: row)
-        let shortForecast = BurnForecast.compute(
-            limit: row?.short, window: .fiveHour, measuredAt: row?.at, now: now, history: row?.shortHistory
-        )
-        let weekForecast = BurnForecast.compute(
-            limit: row?.week, window: .weekly, measuredAt: row?.at, now: now, history: row?.weekHistory
-        )
+        let forecasts = precomputedForecasts ?? rowForecasts(row)
+        let shortForecast = forecasts.short
+        let weekForecast = forecasts.week
         let canExpand = shortForecast != nil || weekForecast != nil
         let isExpanded = canExpand && expandedRowID == key
         let isHovered = canExpand && hoveredRowID == key
@@ -847,6 +1126,7 @@ struct Board: View {
                 )
             }
         }
+        .id(key)
     }
     private func summaryCell(_ summary: ServiceSummary, window: SummaryWindow) -> some View {
         let display = summary.cellDisplay(now: now, window: window, currency: currency)
@@ -1103,6 +1383,67 @@ struct Board: View {
             }
         }
     }
+    var displayedSaltNotice: SaltNotice? {
+        if onDismissSaltNotice != nil {
+            return saltNotice
+        }
+        return saltNotice ?? snapshot?.saltNotice
+    }
+    private func saltNoticeBanner(_ notice: SaltNotice) -> some View {
+        let bg: Color = {
+            switch notice.severity {
+            case .info: theme.infoSoft
+            case .warning: theme.warningSoft
+            case .error: theme.destructiveSoft
+            }
+        }()
+        let accent: Color = {
+            switch notice.severity {
+            case .info: theme.infoForeground
+            case .warning: theme.warningForeground
+            case .error: theme.destructiveForeground
+            }
+        }()
+        let border: Color = {
+            switch notice.severity {
+            case .info: theme.info.opacity(0.45)
+            case .warning: theme.warning.opacity(0.45)
+            case .error: theme.destructive.opacity(0.45)
+            }
+        }()
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: notice.symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(accent)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(notice.title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(accent)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(notice.detail)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(theme.foreground)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if notice.isDismissible, let onDismissSaltNotice {
+                Button("확인", action: onDismissSaltNotice)
+                    .buttonStyle(ShadcnButtonStyle(variant: .outline, theme: theme, compact: true))
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(border, lineWidth: 1)
+        )
+    }
     var body: some View {
         VStack(spacing: 10) {
             // Header
@@ -1116,6 +1457,10 @@ struct Board: View {
                 }
             }
 
+            if let notice = displayedSaltNotice {
+                saltNoticeBanner(notice)
+            }
+
             tabBar
 
             if activeTab == .sessions {
@@ -1127,7 +1472,55 @@ struct Board: View {
             let hasCodexSummary = snapshot?.codexSummary?.connected == true
             let hasCodexQuotas = !rows.isEmpty
             let hasProfiles = !plans.profiles.isEmpty
+            let hasSummarySection = hasClaude || (hasCodexSummary && !hasCodexQuotas)
             if hasClaude || hasCodexQuotas || hasCodexSummary || hasProfiles {
+                let entries = snapshot?.visibleIndices ?? []
+                let entryData = entries.map { i -> (index: Int, row: Row?, forecasts: (short: BurnForecast?, week: BurnForecast?)) in
+                    let row = rows[i]
+                    return (i, row, rowForecasts(row))
+                }
+                let forecastRowCount = entryData.filter { $0.forecasts.short != nil || $0.forecasts.week != nil }.count
+                let hasActiveExpandedRow = expandedRowID != nil && entryData.contains { item in
+                    rowKey(item.index, row: item.row) == expandedRowID
+                        && (item.forecasts.short != nil || item.forecasts.week != nil)
+                }
+                let listLayout = AccountListLayout.resolve(
+                    accountCount: entries.count,
+                    forecastRowCount: forecastRowCount,
+                    profileCount: plans.profiles.count,
+                    hasExpandedDrawer: hasActiveExpandedRow,
+                    visibleScreenHeight: availableScreenHeight,
+                    hasSaltNotice: displayedSaltNotice != nil,
+                    extraChromeHeight: accountListExtraChromeHeight(),
+                    rowExtraHeight: accountListRowExtraHeight()
+                )
+                let profileRows = ForEach(Array(plans.profiles.enumerated()), id: \.element.generation) { idx, profile in
+                    let brand = ServiceBrand.forService(profile.service)
+                    if hasCodexQuotas || idx > 0 {
+                        Rectangle().fill(theme.border.opacity(0.6)).frame(height: 1)
+                    }
+                    HStack(spacing: 7) {
+                        Circle()
+                            .fill(brand.color(dark: theme.isDark))
+                            .frame(width: 7, height: 7)
+                        Text(profile.profileCode)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(theme.foreground)
+                        Text(profile.service + " · 직접")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(theme.mutedForeground)
+                        Text(plans.choice(profile) ?? "미확인")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(theme.mutedForeground)
+                        Spacer()
+                        Text("로컬 표시")
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.mutedForeground)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                }
+
                 VStack(spacing: 0) {
                     if hasCodexQuotas {
                         HStack(spacing: 10) {
@@ -1143,23 +1536,51 @@ struct Board: View {
 
                         Rectangle().fill(theme.border).frame(height: 1)
 
-                        ForEach(Array(rows.enumerated()), id: \.offset) { i, row in
-                            if i > 0 {
-                                Rectangle().fill(theme.border.opacity(0.45)).frame(height: 1).padding(.leading, 12)
+                        let codexListBody = VStack(spacing: 0) {
+                            ForEach(Array(entryData.enumerated()), id: \.element.index) { pos, item in
+                                let i = item.index
+                                let row = item.row
+                                if pos > 0 {
+                                    Rectangle().fill(theme.border.opacity(0.45)).frame(height: 1).padding(.leading, 12)
+                                }
+                                expandableAccountRow(
+                                    index: i,
+                                    row: row,
+                                    brand: .codex,
+                                    titleText: row?.accountUnverified == true ? "계정 미확인" : names.title(i, row: row),
+                                    sourceText: "Codex",
+                                    planText: row?.accountUnverified == true ? nil : plan(i),
+                                    verticalPadding: 7,
+                                    precomputedForecasts: item.forecasts
+                                )
                             }
-                            expandableAccountRow(
-                                index: i,
-                                row: row,
-                                brand: .codex,
-                                titleText: row?.accountUnverified == true ? "계정 미확인" : names.title(i, row: row),
-                                sourceText: "Codex",
-                                planText: row?.accountUnverified == true ? nil : plan(i),
-                                verticalPadding: 7
-                            )
+                            if hasProfiles {
+                                profileRows
+                            }
+                        }
+                        if listLayout.shouldScroll {
+                            ScrollViewReader { proxy in
+                                ScrollView {
+                                    codexListBody
+                                }
+                                .frame(height: listLayout.maxListHeight)
+                                .onAppear {
+                                    if let expandedRowID {
+                                        proxy.scrollTo(expandedRowID, anchor: .center)
+                                    }
+                                }
+                                .onChange(of: expandedRowID) { _, newID in
+                                    if let newID {
+                                        proxy.scrollTo(newID, anchor: .center)
+                                    }
+                                }
+                            }
+                        } else {
+                            codexListBody
                         }
                     }
 
-                    if hasClaude || (hasCodexSummary && !hasCodexQuotas) {
+                    if hasSummarySection {
                         if hasCodexQuotas {
                             Rectangle().fill(theme.border).frame(height: 1)
                         }
@@ -1243,33 +1664,25 @@ struct Board: View {
                         }
                     }
 
-                    let hasPriorSection = hasClaude || hasCodexQuotas || hasCodexSummary
-                    ForEach(Array(plans.profiles.enumerated()), id: \.element.generation) { idx, profile in
-                        let brand = ServiceBrand.forService(profile.service)
-                        if hasPriorSection || idx > 0 {
+                    if !hasCodexQuotas && hasProfiles {
+                        if hasSummarySection {
                             Rectangle().fill(theme.border.opacity(0.6)).frame(height: 1)
                         }
-                        HStack(spacing: 7) {
-                            Circle()
-                                .fill(brand.color(dark: theme.isDark))
-                                .frame(width: 7, height: 7)
-                            Text(profile.profileCode)
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(theme.foreground)
-                            Text(profile.service + " · 직접")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(theme.mutedForeground)
-                            Text(plans.choice(profile) ?? "미확인")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(theme.mutedForeground)
-                            Spacer()
-                            Text("로컬 표시")
-                                .font(.system(size: 11))
-                                .foregroundStyle(theme.mutedForeground)
+                        let manualListBody = VStack(spacing: 0) {
+                            profileRows
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
+                        if listLayout.shouldScroll {
+                            ScrollView {
+                                manualListBody
+                            }
+                            .frame(height: listLayout.maxListHeight)
+                        } else {
+                            manualListBody
+                        }
                     }
+                }
+                .onChange(of: listLayout.shouldScroll) { _, _ in
+                    hoveredRowID = nil
                 }
                 .background(theme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1308,6 +1721,26 @@ struct Board: View {
                 .background(theme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.border, lineWidth: 1))
             #else
+            let entries = snapshot?.visibleIndices ?? []
+            let entryData = entries.map { i -> (index: Int, row: Row?, forecasts: (short: BurnForecast?, week: BurnForecast?)) in
+                let row = rows[i]
+                return (i, row, rowForecasts(row))
+            }
+            let forecastRowCount = entryData.filter { $0.forecasts.short != nil || $0.forecasts.week != nil }.count
+            let hasActiveExpandedRow = expandedRowID != nil && entryData.contains { item in
+                rowKey(item.index, row: item.row) == expandedRowID
+                    && (item.forecasts.short != nil || item.forecasts.week != nil)
+            }
+            let listLayout = AccountListLayout.resolve(
+                accountCount: entries.count,
+                forecastRowCount: forecastRowCount,
+                profileCount: plans.profiles.count,
+                hasExpandedDrawer: hasActiveExpandedRow,
+                visibleScreenHeight: availableScreenHeight,
+                hasSaltNotice: displayedSaltNotice != nil,
+                extraChromeHeight: accountListExtraChromeHeight(),
+                rowExtraHeight: accountListRowExtraHeight()
+            )
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
                     Text("계정 · 서비스 · 플랜").frame(width: 204, alignment: .leading)
@@ -1322,7 +1755,6 @@ struct Board: View {
 
                 Rectangle().fill(theme.border).frame(height: 1)
 
-                let entries = snapshot?.visibleIndices ?? []
                 let rowsBody = VStack(spacing: 0) {
                     if entries.isEmpty && plans.profiles.isEmpty {
                         HStack {
@@ -1334,12 +1766,13 @@ struct Board: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
                     } else {
-                        ForEach(Array(entries.enumerated()), id: \.element) { pos, i in
-                            let row = rows[i]
+                        ForEach(Array(entryData.enumerated()), id: \.element.index) { pos, item in
+                            let i = item.index
+                            let row = item.row
                             let svc = snapshot?.service(at: i) ?? "Claude"
                             let brand = ServiceBrand.forService(svc)
                             if pos > 0 {
-                                let prevIndex = entries[pos - 1]
+                                let prevIndex = entryData[pos - 1].index
                                 let prevSvc = snapshot?.service(at: prevIndex) ?? "Claude"
                                 if prevSvc != svc {
                                     Rectangle().fill(theme.border).frame(height: 1)
@@ -1354,7 +1787,8 @@ struct Board: View {
                                 titleText: row?.accountUnverified == true ? "계정 미확인" : names.title(i, row: row),
                                 sourceText: row?.sourceLabel ?? (svc == "Codex" ? (row?.cliSnapshot == true ? "Codex CLI" : "Codex") : svc),
                                 planText: row?.accountUnverified == true ? nil : plan(i),
-                                verticalPadding: 6
+                                verticalPadding: 6,
+                                precomputedForecasts: item.forecasts
                             )
                         }
                     }
@@ -1386,26 +1820,29 @@ struct Board: View {
                         .padding(.vertical, 6)
                     }
                 }
-                let hasActiveExpandedRow = expandedRowID != nil && entries.contains { i in
-                    let row = rows[i]
-                    guard rowKey(i, row: row) == expandedRowID else { return false }
-                    let s = BurnForecast.compute(
-                        limit: row?.short, window: .fiveHour, measuredAt: row?.at, now: now, history: row?.shortHistory
-                    )
-                    if s != nil { return true }
-                    let w = BurnForecast.compute(
-                        limit: row?.week, window: .weekly, measuredAt: row?.at, now: now, history: row?.weekHistory
-                    )
-                    return w != nil
-                }
-                if entries.count + plans.profiles.count > 6 {
-                    ScrollView {
-                        rowsBody
+                if listLayout.shouldScroll {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            rowsBody
+                        }
+                        .frame(height: listLayout.maxListHeight)
+                        .onAppear {
+                            if let expandedRowID {
+                                proxy.scrollTo(expandedRowID, anchor: .center)
+                            }
+                        }
+                        .onChange(of: expandedRowID) { _, newID in
+                            if let newID {
+                                proxy.scrollTo(newID, anchor: .center)
+                            }
+                        }
                     }
-                    .frame(height: hasActiveExpandedRow ? 390 : 300)
                 } else {
                     rowsBody
                 }
+            }
+            .onChange(of: listLayout.shouldScroll) { _, _ in
+                hoveredRowID = nil
             }
             .background(theme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))

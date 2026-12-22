@@ -777,6 +777,80 @@ import Foundation
         )!
         precondition(bfExhausted.status == .exhausted)
 
+        precondition(bfExhausted.status == .exhausted)
+
+        // --- Beta AccountListLayout & Board.resolvedAccountListLayout checks ---
+        let betaNowEpoch = bfNow.timeIntervalSince1970
+        let betaClaudeSum = ServiceSummary(
+            connected: true, at: betaNowEpoch, todayTokens: 2000, monthTokens: 20_000,
+            todayCost: 0.5, monthCost: 5.0, todayCalls: 4, monthCalls: 40, recentModel: "Opus 5.5"
+        )
+        func makeBetaCodex(_ count: Int) -> [Row] {
+            (0..<count).map { idx in
+                Row(
+                    at: betaNowEpoch,
+                    short: Limit(left: 55, reset: betaNowEpoch + 3 * 3600),
+                    week: Limit(left: 70, reset: betaNowEpoch + 4 * 86_400),
+                    service: "Codex", slot: idx, generation: "beta-c-\(idx)",
+                    code: String(format: "B%05d", idx),
+                    shortHistory: [QuotaSample(at: betaNowEpoch - 1800, rem: 65), QuotaSample(at: betaNowEpoch, rem: 55)]
+                )
+            }
+        }
+        // Typical 2 Codex rows + Claude summary on 1080pt / 1440pt screen: expands fully without scroll
+        let betaNormalSnap = Snapshot(
+            local: Money(at: betaNowEpoch, day: 1.0, month: 10.0),
+            codex: makeBetaCodex(2), rows: [], claude: betaClaudeSum
+        )
+        let betaNormalBoard = Board(
+            snapshot: betaNormalSnap, now: betaNowEpoch,
+            currency: Currency(rate: nil, requested: false),
+            names: Names(), plansReady: true, availableScreenHeight: 1080
+        )
+        precondition(!betaNormalBoard.resolvedAccountListLayout().shouldScroll)
+        precondition(!betaNormalBoard.resolvedAccountListLayout(expandedRowID: "beta-c-0").shouldScroll)
+
+        // Many Codex rows + Claude summary + onboarding banner on 800pt screen: switches to safe scroll inside 800pt bounds
+        let betaManySnap = Snapshot(
+            local: Money(at: betaNowEpoch, day: 1.0, month: 10.0),
+            codex: makeBetaCodex(12), rows: [], claude: betaClaudeSum
+        )
+        let betaSmallBoard = Board(
+            snapshot: betaManySnap, now: betaNowEpoch,
+            currency: Currency(rate: nil, requested: false),
+            names: Names(), plansReady: true,
+            availableScreenHeight: 800, hasOnboardingBanner: true
+        )
+        let betaSmallLayout = betaSmallBoard.resolvedAccountListLayout()
+        let betaExpectedExtra = AccountListLayout.betaOnboardingBannerHeight
+            + AccountListLayout.betaSummaryHeaderHeight
+            + AccountListLayout.betaSummaryRowHeight
+        precondition(betaSmallLayout.shouldScroll && betaSmallLayout.scrollViewportHeight == betaSmallLayout.maxListHeight)
+        precondition(
+            betaSmallLayout.maxListHeight + AccountListLayout.nonListChromeHeight + betaExpectedExtra
+                <= 800 - AccountListLayout.popoverScreenMargin
+        )
+
+        // Manual-only profiles on 640pt screen + onboarding + Claude summary: safely scrolls within viewport floor
+        let betaProfileDir = dir.appendingPathComponent("beta-layout-profiles", isDirectory: true)
+        try fm.createDirectory(at: betaProfileDir, withIntermediateDirectories: true)
+        var manyBetaPlans = PlanSettings()
+        for _ in 0..<12 {
+            try manyBetaPlans.addProfile("Claude", reserved: [], directory: betaProfileDir)
+        }
+        let betaProfilesOnlySnap = Snapshot(
+            local: Money(at: betaNowEpoch, day: 1.0, month: 10.0),
+            codex: [], rows: [], claude: betaClaudeSum
+        )
+        let betaProfilesSmallBoard = Board(
+            snapshot: betaProfilesOnlySnap, now: betaNowEpoch,
+            currency: Currency(rate: nil, requested: false),
+            names: Names(), plans: manyBetaPlans, plansReady: true,
+            availableScreenHeight: 640, hasOnboardingBanner: true
+        )
+        let betaProfilesLayout = betaProfilesSmallBoard.resolvedAccountListLayout()
+        precondition(betaProfilesLayout.shouldScroll && betaProfilesLayout.maxListHeight == AccountListLayout.absoluteMinScrollHeight)
+
         print("Native fixture checks passed")
     }
 }

@@ -1,11 +1,9 @@
 import Foundation
 
 struct Names: Codable {
-    static let previous = ["A", "B", "C", "D", "E", "개인"]
-    static let stars = ["Vega", "Rigel", "Sirius", "Altair", "Spica", "Arcturus"]
     var version: Int? = 3
-    var labels = Array(repeating: "", count: 6)
-    var bindings: [String]? = Array(repeating: "", count: 6)
+    var labels: [String] = []
+    var bindings: [String]? = []
     var custom: [String: String]? = nil
 
     var allCustomLabels: [String] {
@@ -16,33 +14,35 @@ struct Names: Codable {
         guard let file = directory?.appendingPathComponent("names.json"),
               let data = try? Data(contentsOf: file),
               var names = try? JSONDecoder().decode(Names.self, from: data),
-              names.labels.count == 6, names.labels.allSatisfy({ $0.isEmpty || valid($0) }),
+              names.labels.allSatisfy({ $0.isEmpty || valid($0) }),
               (names.custom?.values.allSatisfy({ $0.isEmpty || valid($0) }) ?? true)
         else { return Self() }
         if names.version != 3 {
-            for i in previous.indices where names.labels[i] == (names.version == nil ? previous[i] : stars[i]) {
-                names.labels[i] = ""
-            }
-            names.bindings = Array(repeating: "", count: 6)
+            names.bindings = Array(repeating: "", count: names.labels.count)
             names.version = 3
         }
-        guard names.bindings?.count == 6 else { return Self() }
+        guard names.bindings?.count == names.labels.count else { return Self() }
         return names
     }
     mutating func bind(_ rows: [Row?]) {
-        for i in labels.indices where !labels[i].isEmpty && bindings?[i] == "" {
+        guard var currentBindings = bindings, currentBindings.count == labels.count else { return }
+        for i in labels.indices where !labels[i].isEmpty && currentBindings[i] == "" {
             if rows.indices.contains(i),
                let row = rows[i],
                row.service == nil || row.service == "Claude",
                let key = row.generation {
-                bindings?[i] = key
+                currentBindings[i] = key
             }
         }
+        bindings = currentBindings
     }
     mutating func setAlias(_ alias: String?, for generation: String) {
-        for i in labels.indices where bindings?[i] == generation {
-            labels[i] = ""
-            bindings?[i] = ""
+        if var currentBindings = bindings, currentBindings.count == labels.count {
+            for i in labels.indices where currentBindings[i] == generation {
+                labels[i] = ""
+                currentBindings[i] = ""
+            }
+            bindings = currentBindings
         }
         var map = custom ?? [:]
         if let alias, !alias.isEmpty {
@@ -66,11 +66,12 @@ struct Names: Codable {
         guard let file = directory?.appendingPathComponent("names.json"),
               active.allSatisfy(Self.valid), Set(active).count == active.count else { throw CocoaError(.fileWriteUnknown) }
         try JSONEncoder().encode(self).write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
     func title(_ i: Int, row: Row?) -> String {
         guard let row, let generation = row.generation, let code = row.code else { return "—" }
         if let alias = custom?[generation], !alias.isEmpty { return alias }
-        if i < labels.count, bindings?[i] == generation, !labels[i].isEmpty { return labels[i] }
+        if i < labels.count, let bindings, i < bindings.count, bindings[i] == generation, !labels[i].isEmpty { return labels[i] }
         return code
     }
 }
@@ -96,7 +97,7 @@ func refreshMessage(success: Bool, saved: Bool) -> String {
 }
 
 // Plan overrides are keyed by provider and local registry generation, never row order.
-// Anonymous quota groups have no durable identity and cannot carry a choice across scans.
+// Unverified quota groups have no durable identity and cannot carry a choice across scans.
 struct PlanSettings {
     private(set) var revision = UUID()
     private var saved: [String:String] = [:]
@@ -114,7 +115,7 @@ struct PlanSettings {
         revision = UUID()
         temporary.removeAll()
     }
-    // User-created display profiles are independent of imported anonymous groups.
+    // User-created display profiles are independent of imported unverified groups.
     var profiles: [PlanTarget] {
         saved.compactMap { key, value in
             guard key.hasPrefix("profile:"), ["Claude","Gemini"].contains(value) else { return nil }
@@ -144,6 +145,7 @@ struct PlanSettings {
     private mutating func persist(_ next: [String:String], _ directory: URL?) throws {
         guard let file = directory?.appendingPathComponent("plans.json") else { throw CocoaError(.fileWriteUnknown) }
         try JSONEncoder().encode(next).write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         saved = next
     }
     func choice(_ target: PlanTarget) -> String? {

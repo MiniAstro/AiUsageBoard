@@ -29,12 +29,17 @@ import Foundation
         precondition(names.labels.allSatisfy { $0.isEmpty })
         precondition(!Names.valid("a@b") && !Names.valid("123456789"))
         var legacy = Names()
-        legacy.labels = Names.previous
-        legacy.labels[2] = "직접설정"
+        legacy.labels = ["", "", "직접설정"]
+        legacy.bindings = nil
         legacy.version = nil
         try legacy.save(directory)
         let migrated = Names.read(directory)
-        precondition(migrated.labels == ["","","직접설정","","",""])
+        precondition(migrated.version == 3 && migrated.labels == ["", "", "직접설정"] && migrated.bindings == ["", "", ""])
+        // Existing v3 saved aliases with positional labels and custom map remain readable without data loss.
+        let savedV3 = #"{"version":3,"labels":["","업무용","","","",""],"bindings":["","gen-slot","","","",""],"custom":{"gen-custom":"보조"}}"#
+        try Data(savedV3.utf8).write(to: directory.appendingPathComponent("names.json"))
+        let restoredV3 = Names.read(directory)
+        precondition(restoredV3.labels.count == 6 && restoredV3.labels[1] == "업무용" && restoredV3.custom?["gen-custom"] == "보조")
         var edit = AccountEdit(generation: "a", alias: "draft")
         precondition(!edit.matches("b") && !edit.matches(nil))
         edit.reset("b", label: "B1A2C3")
@@ -60,6 +65,10 @@ import Foundation
         precondition(names.title(0, row: row) == "ABC123")
         names.setAlias("업무", for: "first")
         try names.save(directory)
+        let namesMode = (try FileManager.default.attributesOfItem(
+            atPath: directory.appendingPathComponent("names.json").path
+        )[.posixPermissions] as? NSNumber)?.intValue
+        precondition(namesMode == 0o600)
         let loaded = Names.read(directory)
         precondition(loaded.title(0, row: row) == "업무" && loaded.title(1, row: gemRow) == "XYZ987")
 
@@ -95,6 +104,10 @@ import Foundation
         precondition(title(0) == "AI Pro" && title(1) == "미확인")
         try plans.apply("AI Ultra", to: gemTarget, live: gemTarget, directory: directory)
         try plans.apply("Pro", to: codexTarget, live: codexTarget, directory: directory)
+        let plansMode = (try FileManager.default.attributesOfItem(
+            atPath: directory.appendingPathComponent("plans.json").path
+        )[.posixPermissions] as? NSNumber)?.intValue
+        precondition(plansMode == 0o600)
         precondition(title(0) == "AI Ultra (직접)" && title(1) == "Pro (직접)")
         precondition(title(1, 1923) == "미확인" && title(0, 122) == "미확인")
         plans.refresh()

@@ -4,7 +4,7 @@
 
 ## Download
 
-**[⬇ Download the latest release](https://github.com/MiniAstro/AiUsageBoard/releases/latest)** (`AiUsageBoard-1.3.0.dmg`)
+**[⬇ Download the latest release](https://github.com/MiniAstro/AiUsageBoard/releases/latest)** (`AiUsageBoard-1.3.1.dmg`)
 
 - **Requirements**: macOS 14 (Sonoma) or later, Python 3.9+ (`/usr/bin/python3` from Xcode Command Line Tools, or Homebrew `python3`)
 - **Universal binary**: Apple Silicon (arm64) + Intel (x86_64)
@@ -12,13 +12,12 @@
 - **Install**: open the DMG → drag `AiUsageBoard.app` into `Applications` → launch it. It lives in the menu bar (no Dock icon).
 - Free and open source under the [MIT License](LICENSE).
 
-## What's new in 1.3.0
+## What's new in 1.3.1
 
-- **Pace tick on the 5-hour and weekly bars**: a small vertical mark shows how much quota you would have left at an even pace right now, so you can see at a glance whether you are burning faster or slower than that.
-- **One-line forecast under each bar**: the estimated time the quota runs out (for example `오늘 14:20 소진 예상`), or that it should last until the reset (`초기화까지 여유 (~38%)`).
-- **Click a row to open the forecast curve**: a burn-down chart for the 5-hour or weekly window with the even-pace line, your measured remaining quota, the projected line and, if the quota would run out early, the shaded gap before the reset. One row is open at a time.
-- **Live rate from local history, with a window-average fallback**: the forecast prefers the rate measured from recent snapshots on your Mac (last 90 minutes for 5-hour, last 24 hours for weekly). Until there are enough snapshots it uses the average since the window started, once enough time has passed and some quota has been used. No forecast is shown when a reading is missing, stale or past its reset time.
-- **New local history file** for the above: see [Quota history](#quota-history) for exactly what is stored.
+- **Per-device salted keys**: the account keys in the app's local files are now HMAC-SHA256 values made with a random 32-byte salt created on your Mac, instead of unsalted SHA-256. See [Account keys and salt](#account-keys-and-salt) for what this does and does not protect against.
+- **Automatic migration of existing data**: accounts are moved to the new keys the first time the app refreshes and sees them, keeping their order, display codes, aliases and the history of the last 8 days. An account that is not visible at that point is moved the next time it is seen.
+- **Tighter file permissions**: `names.json` (aliases) and `plans.json` (plan choices) get `0600` permissions the next time they are saved.
+- **Documentation corrections** about what is stored and how the keys are made.
 
 ## Features
 
@@ -34,23 +33,30 @@
 
 - **No telemetry, no accounts, no server of ours.** Everything is computed on your Mac, and the files the app writes stay under `~/Library/Application Support/UsageBoard` and `~/Library/Application Support/AiUsageBoard` (plus your theme choice in the app's standard macOS preferences file).
 - **Read-only local logs**: token counts, models and quota fields are aggregated from `~/.claude/projects`, `~/.codex/sessions`, `~/.codex/archived_sessions` and `~/.gemini/tmp/*/chats`. Conversation text, prompts, code, plain e-mail addresses and OAuth tokens are never written to disk or logs.
-- **Session list is sanitized**: only a cleaned-up project folder name (or the first 8 characters of a session hash) is shown, never user names or full `/Users/...` paths.
+- **Session list is sanitized**: only a cleaned-up project folder name (or the first 8 characters of a salted session hash) is shown, never user names or full `/Users/...` paths.
 - **Network requests the app makes** (read-only, nothing else):
   - `https://api.anthropic.com/api/oauth/usage` — only if you are logged in to Claude Code; your existing token is read in memory only and never stored.
   - `https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` and `:retrieveUserQuota` — only if you are logged in to Gemini CLI (`~/.gemini/oauth_creds.json`); token read in memory only.
   - `https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml` — public ECB exchange rates for USD ↔ KRW. No usage or account data is sent.
 - **Codex**: if the `codex` CLI is installed, `codex app-server --stdio` is asked once per refresh for `account/rateLimits/read` over local stdio.
-- **TeamAI (optional)**: only if the `teamai` CLI is installed, `teamai usage --json --redact full` is run once per refresh with e-mail addresses redacted; the app keeps only the remaining quota, reset and measurement times, the plan and a SHA-256 hash of each Claude account ID.
+- **TeamAI (optional)**: only if the `teamai` CLI is installed, `teamai usage --json --redact full` is run once per refresh with e-mail addresses redacted; the app keeps only the remaining quota, reset and measurement times, the plan and a salted HMAC-SHA256 hash of each Claude account ID.
 
 ### Quota history
 
 - **Where**: `~/Library/Application Support/AiUsageBoard/quota-history.json`, on this Mac only, readable only by your user account (`0600`). It is never sent anywhere.
-- **What**: for each account, a hashed key plus timestamps, remaining percentages and reset times.
-- **The key is a pseudonym, not anonymous**: it is an unsalted SHA-256 hash of an account identifier (Claude account and organization IDs, Codex account ID, or the Google account ID for Gemini CLI). For some Gemini logins, where the Google account ID is not available, the hashed value is the e-mail address, so someone who can read the file could confirm a guessed address. If there is no account information at all, the Google Cloud project ID is hashed (Gemini) or a fixed placeholder is used. Gemini quota that comes from TeamAI uses the fixed key `gemini:models`.
+- **What**: for each account, a hashed key (see below) plus timestamps, remaining percentages and reset times.
 - **Retention**: entries older than 8 days are deleted from this file when the app refreshes, and at most 300 entries are kept per account.
 - **Other files with the same hashes**: `claude-slots.json`, `codex-slots.json`, `gemini-slots.json` and `display-codes.json` under `~/Library/Application Support/UsageBoard` keep these hashes so accounts stay in the same order with the same code. The 8-day deletion does not apply to them.
 - **Copy for display**: the samples needed for the current charts (times and percentages, no account hashes) are also in `~/Library/Application Support/UsageBoard/Menu/summary.json`, which is overwritten at each successful refresh.
 - **To erase the history**: quit the app and delete `quota-history.json` and `Menu/summary.json`. It starts again from empty.
+
+### Account keys and salt
+
+- **How keys are made**: HMAC-SHA256 of an account identifier (Claude account and organization IDs, Codex account ID, or the Google account ID for Gemini CLI) with a random 32-byte salt. For some Gemini logins, where the Google account ID is not available, the identifier is the e-mail address. If there is no account information at all, the Google Cloud project ID (Gemini) or a fixed placeholder is used. Gemini quota that comes from TeamAI uses the fixed key `gemini:models`.
+- **Where the salt is**: `~/Library/Application Support/UsageBoard/hash-salt` (`0600`), created on first run. It is never sent anywhere.
+- **What it protects against**: if only the files with the new salted keys leak, they cannot be used to check a guessed e-mail address. If the salt file is read together with them, that is still possible. Old unsalted keys are not protected this way: keys of accounts not seen since upgrading, and older backups, can still be checked without the salt if the Gemini login was identified by e-mail. The salt is in the same user account, and mostly in the same folder, as those files, so the keys are pseudonyms, not anonymous data.
+- **Back up the whole folder**: if `hash-salt` is deleted or left out of a backup, your aliases, display codes, plan choices and history are disconnected from your accounts and cannot be reconnected without it. Keep `~/Library/Application Support/UsageBoard` together as one folder, along with `~/Library/Application Support/AiUsageBoard` for the history.
+- **Upgrading from 1.3.0 or earlier**: each account's old unsalted SHA-256 key is replaced when the app refreshes and sees that account. Until then the old key stays in the files.
 
 ---
 
@@ -58,15 +64,18 @@
 
 macOS 14 이상에서 **Claude Code · Codex · Gemini CLI 계정의 잔여 한도·초기화 예정 시각·토큰 환산액·최근 12주 활동 히트맵·작업 세션별 사용량**을 메뉴 막대에서 바로 확인하는 네이티브 유틸리티입니다. 별도의 외부 중계 도구 없이 단독 Claude Code · Codex · Gemini CLI만으로 어떤 Mac에서도 100% 독립 동작하며, 로컬에 `teamai` CLI가 설치된 환경에서는 TeamAI의 다중 Claude · Gemini 계정과 미등록 단독 계정을 중복 없이 자동으로 함께 표시합니다. [AI Token Monitor](https://github.com/soulduse/ai-token-monitor)의 기능 범위를 참고해 독립 구현했습니다.
 
-## 주요 기능 (v1.3.0)
+## 주요 기능 (v1.3.1)
 
 - **소진 속도 · 적정 페이스 눈금 · 예상 소진 시각 시각화 (`요약` 탭)**:
   - **적정 페이스 눈금**: 5시간·주간 잔여 바 위에 현재 시각 기준 적정 잔여율 세로 눈금을 표시해 기준 페이스 대비 빠른 소진인지 여유 있는지 한눈에 파악할 수 있습니다.
   - **2단계 소진 속도·ETA 예측**: 로컬 스냅샷이 쌓이면 최근 관찰 창(5시간 구간은 최근 90분, 주간 구간은 최근 24시간 우선)의 **실시간 속도**로 예상 소진 시각(예: `오늘 14:20 소진 예상`, `42분 뒤 소진 예상`, `목 18:00 소진 예상`, `초기화까지 여유 (~38%)`)을 계산하고, 스냅샷이 부족한 동안에는 **구간 평균**으로 폴백합니다. 측정값이 없거나 오래됐거나 초기화 시각이 지난 상태에는 예측을 표시하지 않으며, 리셋 보정 점프(+15% 이상) 이전 기록은 계산에서 제외합니다.
   - **클릭 확장 소진 예측 곡선**: 계정 행을 클릭하면 바로 아래에 `5시간` | `주간` 전환형 번다운 차트 드로어가 열립니다(동시 1개 행). 적정 페이스 대각선, 지금까지의 실제 잔여 실선, 예상 소진 점선, 초기화 전 0% 도달 시 소진 공백 구간 음영을 다크/라이트 테마에 맞춰 선명하게 표시합니다.
-  - **로컬 사용량 이력 저장**: `~/Library/Application Support/AiUsageBoard/quota-history.json`에 계정별 해시 키(`claude:<sha256>` 등)와 측정 시각·잔여율·초기화 시각을 원자적으로 기록합니다.
+  - **로컬 사용량 이력 저장**: `~/Library/Application Support/AiUsageBoard/quota-history.json`에 계정별 해시 키(`claude:<hmac-sha256>` 등)와 측정 시각·잔여율·초기화 시각을 원자적으로 기록합니다.
     - 이 Mac에만 `0600` 권한으로 저장하며 밖으로 보내지 않습니다.
-    - 키는 계정 식별자를 소금 없이 SHA-256으로 해시한 값입니다(Claude 계정·조직 ID, Codex 계정 ID, Gemini는 Google 계정 ID). Google 계정 ID를 얻을 수 없는 일부 Gemini 로그인은 이메일을 해시하므로, 파일을 읽을 수 있는 사람이 이메일을 추측해 맞는지 확인할 수 있습니다. 계정 정보가 전혀 없으면 Google Cloud 프로젝트 ID를 해시하거나(Gemini) 고정된 값을 쓰고, TeamAI에서 받은 Gemini 한도는 고정 키 `gemini:models`를 씁니다.
+    - 키는 계정 식별자를 기기별 무작위 소금(32바이트)과 함께 HMAC-SHA256으로 해시한 값입니다(Claude 계정·조직 ID, Codex 계정 ID, Gemini는 Google 계정 ID). Google 계정 ID를 얻을 수 없는 일부 Gemini 로그인은 이메일을 해시합니다. 계정 정보가 전혀 없으면 Google Cloud 프로젝트 ID(Gemini)나 고정된 값을 해시하고, TeamAI에서 받은 Gemini 한도는 고정 키 `gemini:models`를 씁니다.
+    - 소금은 `~/Library/Application Support/UsageBoard/hash-salt`에 `0600` 권한으로 저장하며 밖으로 보내지 않습니다. 새 키가 든 파일만 새어 나가면 이메일을 추측해 맞춰 볼 수 없지만, 소금 파일까지 함께 읽히면 가능합니다. 업그레이드 후 아직 보이지 않은 계정의 예전 키와 이전 백업은 소금이 없으므로, 이메일로 식별한 Gemini 로그인이라면 소금 없이도 맞춰 볼 수 있습니다.
+    - **백업**: `hash-salt`를 지우거나 백업에서 빠뜨리면 별칭·표시 코드·플랜 설정·이력이 계정과 끊기고, 이 파일 없이는 되살릴 수 없습니다. `~/Library/Application Support/UsageBoard` 폴더를 통째로 백업하고, 이력이 있는 `~/Library/Application Support/AiUsageBoard` 폴더도 함께 백업하세요.
+    - **1.3.0 이하에서 업그레이드**: 처음 갱신할 때 보이는 계정의 순서·표시 코드·별칭과 최근 8일 이력을 새 키로 자동으로 옮깁니다. 그때 보이지 않은 계정은 다음에 보일 때 옮기며, 그전까지는 소금 없는 예전 키가 파일에 남습니다.
     - 8일이 지난 기록은 앱이 갱신될 때 이 파일에서 삭제하고, 계정당 최대 300개까지만 보관합니다.
     - 같은 해시가 `~/Library/Application Support/UsageBoard`의 `claude-slots.json`·`codex-slots.json`·`gemini-slots.json`·`display-codes.json`에도 있으며(계정 순서와 표시 코드 유지용), 이 파일들에는 8일 삭제가 적용되지 않습니다.
     - 현재 차트에 필요한 기록(시각·잔여율, 계정 해시 없음)은 `~/Library/Application Support/UsageBoard/Menu/summary.json`에도 들어가며, 갱신에 성공할 때마다 덮어씁니다. 이력을 지우려면 앱을 종료하고 `quota-history.json`과 이 파일을 삭제하세요.
@@ -76,13 +85,13 @@ macOS 14 이상에서 **Claude Code · Codex · Gemini CLI 계정의 잔여 한�
   - **Codex (OpenAI)**: 로컬 Codex CLI가 있으면 `codex app-server`(`account/rateLimits/read`)로 실시간 5시간·주간 잔여율·초기화 시각·플랜을 조회하며, 미설치/실패 시 로컬 세션 로그 관측(7일 lookback)으로 안전하게 폴백합니다. (TeamAI가 설치되어 있더라도 Codex는 항상 로컬 `codex` CLI/로그 기준으로만 수집합니다.)
   - **Gemini (Google)**: 로컬 Gemini CLI 자격 증명(`~/.gemini/oauth_creds.json`)을 읽기 전용으로 감지해 Google Code Assist 표준 엔드포인트(`loadCodeAssist` / `retrieveUserQuota`)에서 Gemini 계정 잔여율과 초기화 예정 시각을 자동 표시합니다(여러 모델 버킷이 반환되면 가장 보수적인 최저 잔여율 기준 표시).
   - **선택적 `teamai` CLI 자동 감지 (미설치 시 완전 독립 동작)**: 로컬에 `teamai` CLI가 설치되어 있으면 `teamai usage --json --redact full`을 짧은 타임아웃으로 1회 읽기 전용 조회해 등록된 모든 Claude 계정(개수 제한 없이 동적 표시)과 Gemini 한도를 자동으로 합산합니다.
-    - **중복 제거 규칙**: TeamAI Claude 계정의 `accountUuid:organizationUuid` SHA-256 해시와 단독 Claude Code OAuth 자격 증명의 계정/조직 해시를 대조해 이미 TeamAI에 포함된 계정은 제외하고, TeamAI에 등록되지 않은 별개 단독 Claude Code 계정은 함께 표시합니다. (계정 식별자가 없는 단독 토큰은 TeamAI Claude 계정이 있을 때 중복 방지를 위해 생략합니다.)
+    - **중복 제거 규칙**: TeamAI Claude 계정의 `accountUuid:organizationUuid` 기기별 HMAC-SHA256 해시와 단독 Claude Code OAuth 자격 증명의 계정/조직 해시를 대조해 이미 TeamAI에 포함된 계정은 제외하고, TeamAI에 등록되지 않은 별개 단독 Claude Code 계정은 함께 표시합니다. (계정 식별자가 없는 단독 토큰은 TeamAI Claude 계정이 있을 때 중복 방지를 위해 생략합니다.)
     - **Gemini 중복 방지**: TeamAI Gemini 응답에는 계정 식별자가 없으므로, TeamAI Gemini 한도가 있으면 중복 없이 TeamAI Gemini를 표시하고 없을 때 단독 Gemini CLI OAuth 한도를 표시합니다.
   - **0% 소진 상태 유지**: 잔여 한도가 `0%`(소진)이고 초기화 예정 시각이 아직 미래라면 마지막 관측 후 30분이 지나더라도 `오래됨`으로 가리지 않고 `소진` 배지 + `0%` + 초기화 예정 시각을 유지합니다. 초기화 시각이 지나면 `재측정 필요`로 전환됩니다.
-  - **계정별 별칭·플랜 설정**: 감지된 Claude·Codex·Gemini 계정마다 안정적인 해시 기반 6자리 기본 코드와 로컬 별칭(1~8자)·플랜 표시를 자유롭게 지정할 수 있습니다.
+  - **계정별 별칭·플랜 설정**: 감지된 Claude·Codex·Gemini 계정마다 기기별 HMAC-SHA256 키로 연결된 6자리 기본 코드와 로컬 별칭(1~8자)·플랜 표시를 자유롭게 지정할 수 있습니다.
 - **작업 세션별 사용량 목록 (`세션별` 탭)**:
   - 팝오버 상단 `요약` | `세션별` 탭에서 최근 30일간 Claude Code · Codex · Gemini CLI 작업 세션별 토큰 수, 추정 환산액(`USD ↔ KRW` 연동), 주요 모델, 호출 수, 마지막 활동 시각을 **`전체` | `Claude` | `Codex` | `Gemini`** 4개 필터와 `최신순`/`비용순` 정렬로 확인할 수 있습니다(상위 50개 표시).
-  - 프라이버시 보호를 위해 대화 원문, 이메일, 사용자명, 전체 경로(`/Users/...`)는 절대 저장하거나 표시하지 않고 정제된 프로젝트 이름(또는 8자리 세션 해시)만 표시합니다.
+  - 프라이버시 보호를 위해 대화 원문, 이메일, 사용자명, 전체 경로(`/Users/...`)는 절대 저장하거나 표시하지 않고 정제된 프로젝트 이름(또는 기기별 소금을 쓴 8자리 세션 해시)만 표시합니다.
 - **토큰 환산액 & 최근 12주 히트맵**:
   - 로컬 `~/.claude/projects`, `~/.codex/sessions`, `~/.codex/archived_sessions`, `~/.gemini/tmp/*/chats` 로그를 중복 제거해 오늘·이번 달 추정 환산액과 84일 일별 토큰 히트맵을 표시합니다.
   - `USD ↔ KRW` 전환은 [ECB 일별 공개 환율](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html)만 조회하며, 사용량·계정 정보는 전송하지 않습니다.
@@ -90,7 +99,7 @@ macOS 14 이상에서 **Claude Code · Codex · Gemini CLI 계정의 잔여 한�
 
 ## 설치 (공증 DMG 배포판)
 
-1. GitHub Releases에서 `AiUsageBoard-1.3.0.dmg`를 내려받아 엽니다.
+1. GitHub Releases에서 `AiUsageBoard-1.3.1.dmg`를 내려받아 엽니다.
 2. `AiUsageBoard.app`을 `Applications` 폴더로 끌어다 놓습니다.
 3. 실행하면 Dock 아이콘 없이 메뉴 막대에 아이콘과 오늘의 추정 토큰 환산액이 표시됩니다. 팝오버를 닫아도 10분마다 자동 갱신하고 절전 해제 시 다시 읽습니다.
 
@@ -116,10 +125,10 @@ Beta/test.sh
 
 ```sh
 # 임시 서명 드라이런 (Universal arm64 + x86_64 + DMG 구조/권한/프라이버시 자동 검증)
-UNIVERSAL=1 APP_NAME=AiUsageBoard BUNDLE_ID=me.riyenas.AiUsageBoard APP_VERSION=1.3.0 APP_BUILD=4 SIGN_IDENTITY=- scripts/package-dmg.sh
+UNIVERSAL=1 APP_NAME=AiUsageBoard BUNDLE_ID=me.riyenas.AiUsageBoard APP_VERSION=1.3.1 APP_BUILD=5 SIGN_IDENTITY=- scripts/package-dmg.sh
 
 # 공증용 빌드 (Developer ID Application + Hardened Runtime + Timestamp)
-UNIVERSAL=1 APP_NAME=AiUsageBoard BUNDLE_ID=me.riyenas.AiUsageBoard APP_VERSION=1.3.0 APP_BUILD=4 \
+UNIVERSAL=1 APP_NAME=AiUsageBoard BUNDLE_ID=me.riyenas.AiUsageBoard APP_VERSION=1.3.1 APP_BUILD=5 \
   SIGN_IDENTITY="Developer ID Application: <TEAM>" scripts/package-dmg.sh
 ```
 
@@ -127,14 +136,14 @@ UNIVERSAL=1 APP_NAME=AiUsageBoard BUNDLE_ID=me.riyenas.AiUsageBoard APP_VERSION=
 
 ## 프라이버시 & 네트워크 요청 안내
 
-- **로컬 처리 우선**: 로컬 로그에서 토큰 수·모델·한도·세션 메타데이터만 집계하며, 대화 원문·프롬프트·코드·이메일 원문·OAuth 토큰을 로그·스냅샷(`summary.json`)·사용량 이력(`quota-history.json`)·설정 파일·화면에 저장하거나 출력하지 않습니다. 계정 식별자는 소금 없는 SHA-256 해시로만 저장하며, 일부 Gemini 로그인은 이메일을 해시한 값입니다.
+- **로컬 처리 우선**: 로컬 로그에서 토큰 수·모델·한도·세션 메타데이터만 집계하며, 대화 원문·프롬프트·코드·이메일 원문·OAuth 토큰을 로그·스냅샷(`summary.json`)·사용량 이력(`quota-history.json`)·설정 파일·화면에 저장하거나 출력하지 않습니다. 계정 식별자는 기기별 무작위 소금을 쓴 HMAC-SHA256 해시로 저장하며, 일부 Gemini 로그인은 이메일을 해시한 값입니다. 새 키가 든 파일만 새어 나가면 이메일을 추측해 맞춰 볼 수 없지만, 소금 파일(`~/Library/Application Support/UsageBoard/hash-salt`)까지 함께 읽히면 가능합니다. 1.3.0 이하에서 만든 예전 키는 그 계정이 다시 보일 때까지 소금 없는 SHA-256으로 남습니다.
 - **네트워크 요청 전체 목록 (읽기 전용)**:
   1. `https://api.anthropic.com/api/oauth/usage` — 로컬 Claude Code OAuth 자격 증명이 유효할 때만 메모리에서 토큰을 읽어 5시간·주간 한도만 조회합니다. 미로그인·만료·키체인 거부/타임아웃(30분 백오프)·오프라인 시 안전하게 건너뜁니다.
   2. `https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` 및 `https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota` — 로컬 Gemini CLI OAuth 자격 증명(`~/.gemini/oauth_creds.json`)이 유효할 때만 메모리에서 토큰을 읽어 Gemini 잔여 한도·초기화 시각·플랜 등급만 조회합니다. 심볼릭 링크 차단·크기 제한·만료/NaN 방어를 적용하며, 미로그인·만료·오류 시 안전하게 건너뜁니다.
   3. `https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml` — USD/KRW 환산 표시를 위한 공개 환율 XML만 내려받습니다(계정·사용량 정보 미전송).
 - **선택적 로컬 CLI 연동**:
   - **Codex CLI 로컬 IPC**: 로컬 `codex` CLI가 있으면 표준 입출력 `codex app-server --stdio`로 `account/rateLimits/read`를 한 번만 요청하며, 로그인·인증 정보 조회를 요청하지 않습니다.
-  - **TeamAI CLI (선택 사항)**: 필수 의존이 아니며, 미설치 시 조용히 건너뛰고 단독 Claude · Codex · Gemini만으로 완전 동작합니다. 설치된 환경에서만 실행 파일 경로·권한을 검증한 뒤 `teamai usage --json --redact full`을 비차단 타임아웃으로 1회 실행합니다. 이메일은 가려진 상태로 받으며, 잔여 한도·초기화 시각·측정 시각·플랜과 Claude 계정 ID의 SHA-256 해시만 보관합니다.
+  - **TeamAI CLI (선택 사항)**: 필수 의존이 아니며, 미설치 시 조용히 건너뛰고 단독 Claude · Codex · Gemini만으로 완전 동작합니다. 설치된 환경에서만 실행 파일 경로·권한을 검증한 뒤 `teamai usage --json --redact full`을 비차단 타임아웃으로 1회 실행합니다. 이메일은 가려진 상태로 받으며, 잔여 한도·초기화 시각·측정 시각·플랜과 Claude 계정 ID의 기기별 HMAC-SHA256 해시만 보관합니다.
 - **중복 제거**:
   - Claude는 메시지 ID당 최신 기록 한 건만 집계합니다.
   - Codex는 세션과 누계 토큰 키로 `.codex/sessions`와 `.codex/archived_sessions` 복제본을 하나로 묶어 비용·토큰·세션 목록 모두 한 번만 집계합니다.

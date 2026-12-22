@@ -23,6 +23,9 @@ class TestUsage(unittest.TestCase):
         self.addCleanup(d.cleanup)
         self.root = Path(d.name)
         self.state = self.root / 'state'
+        salt_patch = patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(self.root / 'test-hash-salt')})
+        salt_patch.start()
+        self.addCleanup(salt_patch.stop)
 
     def session(self, name, timestamps):
         folder = self.root / '.codex/sessions'
@@ -46,7 +49,13 @@ class TestUsage(unittest.TestCase):
         self.assertNotIn('partial', lower)
         self.assertNotIn('/users/', lower)
         self.assertNotIn(str(Path.home()).lower() + '/', lower)
+        self.assertNotIn('anonymous', lower)
         self.assertIn("'--redact', 'full'", source)
+
+        repo_root = Path(u.__file__).resolve().parent
+        readme_text = (repo_root / 'README.md').read_text(encoding='utf-8')
+        self.assertNotIn('개인정보는 일절 저장하지 않습니다', readme_text)
+        self.assertNotIn('익명', readme_text)
 
     def test_prices(self):
         a = dict(input_tokens=100, output_tokens=10, cache_read_input_tokens=20,
@@ -1589,7 +1598,7 @@ time.sleep(30)
         self.assertEqual(loaded_big, {})
         self.assertTrue(writable_big)
 
-        # 5. Non-anonymous keys (emails/paths/tokens) are rejected on save/load
+        # 5. Non-hashed keys (emails/paths/tokens) are rejected on save/load
         priv_file = self.root / 'priv-history.json'
         good_key = 'codex:' + u.digest('fake-account-1')
         self.assertTrue(u.save_quota_history(priv_file, {
@@ -1777,6 +1786,556 @@ time.sleep(30)
         )
         self.assertTrue(all(pt['at'] <= now_ts - 600.0 for pt in older_row['shortHistory']))
         self.assertEqual(older_row['shortHistory'][-1], dict(at=now_ts - 600.0, rem=70.0))
+
+    def test_device_salt_creation_race_security_and_offline_resistance(self):
+        import stat
+        import threading
+
+        # 1. Default salt path under STATE creates 0o700 dir and 0o600 64-hex (32-byte) file
+        default_state = self.root / 'UsageBoard'
+        with patch.object(u, 'STATE', default_state), patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': ''}):
+            resolved = u.salt_file_path()
+            self.assertEqual(resolved, default_state / 'hash-salt')
+            salt1, persistent1 = u.load_or_create_salt()
+            self.assertTrue(persistent1)
+            self.assertEqual(len(salt1), 32)
+            self.assertTrue(resolved.exists())
+            self.assertEqual(stat.S_IMODE(default_state.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(resolved.stat().st_mode), 0o600)
+            raw_hex = resolved.read_text(encoding='ascii')
+            self.assertRegex(raw_hex, r'^[0-9a-f]{64}$')
+            self.assertEqual(bytes.fromhex(raw_hex), salt1)
+            # Re-reading returns exact same salt
+            salt1_again, persistent1_again = u.load_or_create_salt()
+            self.assertTrue(persistent1_again)
+            self.assertEqual(salt1_again, salt1)
+
+        # 2. Verify temp file O_CREAT|O_EXCL|O_NOFOLLOW|O_WRONLY (0o600) + fsync + os.link atomic publish & cleanup
+        open_calls = []
+        link_calls = []
+        real_open = os.open
+        real_link = os.link
+
+        def spy_open(path, flags, *args, **kwargs):
+            open_calls.append((Path(path), flags, args))
+            return real_open(path, flags, *args, **kwargs)
+
+        def spy_link(src, dst):
+            link_calls.append((Path(src), Path(dst)))
+            return real_link(src, dst)
+
+        excl_salt_path = self.root / 'excl-dir' / 'hash-salt'
+        with patch.object(u.os, 'open', side_effect=spy_open), \
+                patch.object(u.os, 'link', side_effect=spy_link):
+            salt_excl, pers_excl = u.load_or_create_salt(salt_file=excl_salt_path)
+        self.assertTrue(pers_excl)
+        self.assertEqual(len(salt_excl), 32)
+        expected_flags = os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | os.O_WRONLY
+        self.assertTrue(any(
+            p.parent == excl_salt_path.parent and p != excl_salt_path and (fl & expected_flags) == expected_flags
+            for p, fl, _ in open_calls
+        ))
+        self.assertEqual(len(link_calls), 1)
+        self.assertEqual(link_calls[0][1], excl_salt_path)
+        self.assertEqual([p.name for p in excl_salt_path.parent.iterdir()], ['hash-salt'])
+
+        # Multi-threaded concurrent creation race: all threads get identical 32-byte salt and no temp files remain
+        race_path = self.root / 'race-dir' / 'hash-salt'
+        barrier = threading.Barrier(8)
+        results = []
+        lock = threading.Lock()
+
+        def worker():
+            barrier.wait()
+            res = u.load_or_create_salt(salt_file=race_path)
+            with lock:
+                results.append(res)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(results), 8)
+        self.assertTrue(all(p for _, p in results))
+        self.assertEqual(len({s for s, _ in results}), 1)
+        self.assertEqual(stat.S_IMODE(race_path.stat().st_mode), 0o600)
+        self.assertEqual([p.name for p in race_path.parent.iterdir()], ['hash-salt'])
+
+        # Simulated os.link FileExistsError race: concurrent creator publishes salt just before os.link,
+        # loser immediately reads complete winner salt and cleans up its temp file.
+        winner_salt = os.urandom(32)
+        race_sim_path = self.root / 'race-sim' / 'hash-salt'
+        race_sim_path.parent.mkdir(mode=0o700)
+
+        def racing_link(src, dst):
+            fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, winner_salt.hex().encode('ascii'))
+            finally:
+                os.close(fd)
+            return real_link(src, dst)  # raises FileExistsError
+
+        with patch.object(u.os, 'link', side_effect=racing_link):
+            got_salt, got_pers = u.load_or_create_salt(salt_file=race_sim_path)
+        self.assertTrue(got_pers)
+        self.assertEqual(got_salt, winner_salt)
+        self.assertEqual([p.name for p in race_sim_path.parent.iterdir()], ['hash-salt'])
+
+        # Failure during os.write leaves neither temp file nor 0-byte salt file at target path
+        fail_salt_path = self.root / 'fail-write-dir' / 'hash-salt'
+        with patch.object(u.os, 'write', side_effect=OSError('disk full')):
+            ephem_fail, pers_fail = u.load_or_create_salt(salt_file=fail_salt_path)
+        self.assertFalse(pers_fail)
+        self.assertEqual(len(ephem_fail), 32)
+        self.assertFalse(fail_salt_path.exists())
+        self.assertEqual(list(fail_salt_path.parent.iterdir()), [])
+
+        # 3. Relative paths and '..' segments blocked without falling back to default STATE salt
+        untouched_state = self.root / 'untouched-state'
+        for bad_path in ('relative/salt', './hash-salt', str(self.root / 'a' / '..' / 'salt')):
+            with patch.object(u, 'STATE', untouched_state), \
+                    patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': bad_path}):
+                self.assertIsNone(u.salt_file_path())
+                ephem, pers = u.load_or_create_salt()
+                self.assertFalse(pers)
+                self.assertEqual(len(ephem), 32)
+            self.assertIsNone(u.salt_file_path(bad_path))
+        self.assertFalse((untouched_state / 'hash-salt').exists())
+
+        # 4. Symlink salt file, symlink ancestor, unsafe permissions (0o644), and corrupt salt rejected
+        sentinel = self.root / 'salt-sentinel.txt'
+        sentinel.write_text('a' * 64)
+        sentinel.chmod(0o600)
+        sym_salt = self.root / 'sym-hash-salt'
+        sym_salt.symlink_to(sentinel)
+        _, pers_sym = u.load_or_create_salt(salt_file=sym_salt)
+        self.assertFalse(pers_sym)
+        self.assertEqual(sentinel.read_text(), 'a' * 64)
+
+        real_dir = self.root / 'real-salt-dir'
+        real_dir.mkdir(mode=0o700)
+        sym_dir = self.root / 'sym-salt-dir'
+        sym_dir.symlink_to(real_dir)
+        _, pers_sym_dir = u.load_or_create_salt(salt_file=sym_dir / 'sub' / 'hash-salt')
+        self.assertFalse(pers_sym_dir)
+        self.assertFalse((real_dir / 'sub').exists())
+
+        loose_salt = self.root / 'loose-salt'
+        loose_salt.write_text('b' * 64)
+        loose_salt.chmod(0o644)
+        _, pers_loose = u.load_or_create_salt(salt_file=loose_salt)
+        self.assertFalse(pers_loose)
+
+        corrupt_salt = self.root / 'corrupt-salt'
+        corrupt_salt.write_text('not-hex-salt')
+        corrupt_salt.chmod(0o600)
+        _, pers_corrupt = u.load_or_create_salt(salt_file=corrupt_salt)
+        self.assertFalse(pers_corrupt)
+
+        # 5. Ephemeral fallback when salt cannot be created/read: local() succeeds without polluting disk
+        ro_state = self.root / 'ro-state'
+        ro_state.mkdir(mode=0o700)
+        existing_display = {'claude:' + u.legacy_digest('ro-au:ro-ou'): dict(code='R1A2B3', generation='9' * 32)}
+        u.atomic(ro_state / 'display-codes.json', existing_display)
+        ro_hist = self.root / 'ro-hist' / 'quota-history.json'
+        future_ms = int((dt.datetime.now().timestamp() + 3600) * 1000)
+        claude_dir = self.root / '.claude'
+        claude_dir.mkdir(exist_ok=True)
+        (claude_dir / '.credentials.json').write_text(json.dumps(dict(claudeAiOauth=dict(
+            accessToken='sk-ant-ro-token',
+            expiresAt=future_ms,
+            accountUuid='ro-au',
+            organizationUuid='ro-ou',
+        ))))
+        oauth_resp = dict(five_hour=dict(utilization=30.0, resets_at='2026-12-22T08:00:00Z'))
+        # Block salt via symlinked salt file so persistent=False
+        with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', ro_state), \
+                patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': str(sym_salt), 'CLAUDE_CONFIG_DIR': ''}), \
+                patch.object(u, 'fetch_teamai_usage', return_value=None), \
+                patch.object(u, 'fetch_claude_oauth_usage', return_value=oauth_resp), \
+                patch.object(u, 'current_gemini_oauth', return_value=None), \
+                patch.object(u, 'current_codex', return_value=None):
+            summary = u.local(read_cli=True, history_file=ro_hist)
+        self.assertEqual(len(summary['rows']), 1)
+        self.assertEqual(summary['rows'][0]['code'], 'R1A2B3')
+        self.assertEqual(summary['rows'][0]['generation'], '9' * 32)
+        self.assertEqual(json.loads((ro_state / 'display-codes.json').read_text()), existing_display)
+        self.assertFalse((ro_state / 'claude-slots.json').exists())
+        self.assertFalse(ro_hist.exists())
+
+        # 6. Different device salts -> different HMAC digests, neither equals unsalted SHA-256 (offline email guess resistant)
+        salt_a, _ = u.load_or_create_salt(salt_file=self.root / 'dev-a' / 'hash-salt')
+        salt_b, _ = u.load_or_create_salt(salt_file=self.root / 'dev-b' / 'hash-salt')
+        self.assertNotEqual(salt_a, salt_b)
+        email_key = 'gemini-account:alice@example.invalid'
+        hmac_a = u.digest(email_key, salt=salt_a)
+        hmac_b = u.digest(email_key, salt=salt_b)
+        unsalted = u.legacy_digest(email_key)
+        self.assertRegex(hmac_a, r'^[0-9a-f]{64}$')
+        self.assertNotEqual(hmac_a, hmac_b)
+        self.assertNotEqual(hmac_a, unsalted)
+        self.assertNotEqual(hmac_b, unsalted)
+
+    def test_hmac_teamai_and_standalone_dedup_consistency(self):
+        payload = self._make_teamai_payload(2, include_gemini=True)
+        dup_au, dup_ou = payload['providers']['claude']['accounts'][0]['id'].split(':', 1)
+        future_ms = int((dt.datetime.now().timestamp() + 3600) * 1000)
+
+        claude_dir = self.root / '.claude'
+        claude_dir.mkdir(exist_ok=True)
+        extra_dir = self.root / 'claude-extra-hmac'
+        extra_dir.mkdir()
+        (extra_dir / '.credentials.json').write_text(json.dumps(dict(claudeAiOauth=dict(
+            accessToken='sk-ant-hmac-unique',
+            expiresAt=future_ms,
+            subscriptionType='pro',
+            accountUuid='unique-hmac-au',
+            organizationUuid='unique-hmac-ou',
+        ))))
+        gem_dir = self.root / '.gemini'
+        gem_dir.mkdir(exist_ok=True)
+        (gem_dir / 'oauth_creds.json').write_text(json.dumps(dict(
+            access_token='ya29.hmac-gem-tok',
+            expiry_date=future_ms,
+        )))
+        (gem_dir / 'google_accounts.json').write_text(json.dumps(dict(active='gem-user@example.invalid')))
+
+        oauth_resp = dict(five_hour=dict(utilization=15.0, resets_at='2026-12-22T09:00:00Z'))
+        stored_keys_by_device = []
+        for dev in ('device-1', 'device-2'):
+            dev_state = self.root / dev / 'state'
+            dev_salt = self.root / dev / 'hash-salt'
+            dev_hist = self.root / dev / 'quota-history.json'
+            (claude_dir / '.credentials.json').write_text(json.dumps(dict(claudeAiOauth=dict(
+                accessToken='sk-ant-hmac-dup',
+                expiresAt=future_ms,
+                accountUuid=dup_au,
+                organizationUuid=dup_ou,
+            ))))
+            with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(extra_dir), 'AIUSAGEBOARD_SALT_FILE': str(dev_salt)}), \
+                    patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', dev_state), \
+                    patch.object(u, 'fetch_teamai_usage', return_value=payload), \
+                    patch.object(u, 'fetch_claude_oauth_usage', return_value=oauth_resp) as fetch_c, \
+                    patch.object(u, 'fetch_gemini_oauth_quota') as fetch_g, \
+                    patch.object(u, 'current_codex', return_value=None):
+                summary = u.local(read_cli=True, history_file=dev_hist)
+                fetch_c.assert_called_once_with('sk-ant-hmac-unique')
+                fetch_g.assert_not_called()
+            self.assertNotIn('_hash', json.dumps(summary))
+            self.assertNotIn('_legacy_hash', json.dumps(summary))
+            claude_rows = [r for r in summary['rows'] if r['service'] == 'Claude']
+            gemini_rows = [r for r in summary['rows'] if r['service'] == 'Gemini']
+            self.assertEqual(len(claude_rows), 3)
+            self.assertEqual(len(gemini_rows), 1)
+            reg = json.loads((dev_state / 'display-codes.json').read_text())
+            claude_keys = {k for k in reg if k.startswith('claude:')}
+            self.assertNotIn('claude:' + u.legacy_digest(f'{dup_au}:{dup_ou}'), claude_keys)
+            self.assertNotIn('claude:' + u.legacy_digest('unique-hmac-au:unique-hmac-ou'), claude_keys)
+            stored_keys_by_device.append(claude_keys)
+
+        # Distinct devices produce completely disjoint HMAC keys for the exact same accounts
+        self.assertTrue(stored_keys_by_device[0].isdisjoint(stored_keys_by_device[1]))
+
+    def test_lossless_legacy_sha256_to_hmac_migration(self):
+        import stat
+
+        mig_state = self.root / 'mig-state'
+        mig_state.mkdir(mode=0o700)
+        mig_salt = mig_state / 'hash-salt'
+        mig_hist = self.root / 'mig-AiUsageBoard' / 'quota-history.json'
+
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        now_ts = now_dt.timestamp()
+        s_res_dt = now_dt + dt.timedelta(hours=3)
+        w_res_dt = now_dt + dt.timedelta(days=4)
+        s_res = s_res_dt.timestamp()
+        w_res = w_res_dt.timestamp()
+        s_res_iso = s_res_dt.isoformat().replace('+00:00', 'Z')
+        w_res_iso = w_res_dt.isoformat().replace('+00:00', 'Z')
+
+        # Legacy unsalted SHA-256 hashes (v1.2.0~v1.3.0 format)
+        c1_raw = 'acct-c1:org-c1'
+        c_unobs_raw = 'acct-unobs:org-unobs'
+        c2_raw = 'acct-c2:org-c2'
+        g1_email = 'gemini-owner@example.invalid'
+        g1_raw = 'gemini-account:' + g1_email
+        g_unobs_raw = 'gemini-account:other-gem@example.invalid'
+        x1_raw = 'codex-acct-1'
+        x_unobs_raw = 'codex-acct-unobs'
+
+        leg_c1 = u.legacy_digest(c1_raw)
+        leg_c_unobs = u.legacy_digest(c_unobs_raw)
+        leg_c2 = u.legacy_digest(c2_raw)
+        leg_g1 = u.legacy_digest(g1_raw)
+        leg_g_unobs = u.legacy_digest(g_unobs_raw)
+        leg_x1 = u.legacy_digest(x1_raw)
+        leg_x_unobs = u.legacy_digest(x_unobs_raw)
+
+        # Pre-populate v1.3.0 slots, display-codes, Menu/names.json (aliases), and quota-history.json
+        u.atomic(mig_state / 'claude-slots.json', {leg_c1: 0, leg_c_unobs: 1, leg_c2: 2})
+        u.atomic(mig_state / 'gemini-slots.json', {leg_g1: 0, leg_g_unobs: 1})
+        u.atomic(mig_state / 'codex-slots.json', {leg_x1: 0, leg_x_unobs: 1})
+        u.atomic(mig_state / 'display-codes.json', {
+            'claude:' + leg_c1: dict(code='C1A2B3', generation='11' * 16),
+            'claude:' + leg_c_unobs: dict(code='C9Z8Y7', generation='22' * 16),
+            'claude:' + leg_c2: dict(code='C2D3E4', generation='33' * 16),
+            'gemini:' + leg_g1: dict(code='G1H2J3', generation='44' * 16),
+            'gemini:' + leg_g_unobs: dict(code='G9K8L7', generation='55' * 16),
+            'codex:' + leg_x1: dict(code='X1M2N3', generation='66' * 16),
+            'codex:' + leg_x_unobs: dict(code='X9P8Q7', generation='77' * 16),
+        })
+        u.atomic(mig_state / 'Menu/names.json', dict(
+            version=3,
+            labels=[''] * 6,
+            bindings=[''] * 6,
+            custom={'11' * 16: '메인클로드', '44' * 16: '보조제미니', '66' * 16: '내코덱스'},
+        ))
+        u.save_quota_history(mig_hist, {
+            'claude:' + leg_c1: [
+                dict(at=now_ts - 1800, s_rem=90.0, s_res=s_res, w_rem=85.0, w_res=w_res),
+                dict(at=now_ts - 900, s_rem=82.0, s_res=s_res, w_rem=82.0, w_res=w_res),
+            ],
+            'claude:' + leg_c_unobs: [
+                dict(at=now_ts - 1200, s_rem=70.0, s_res=s_res, w_rem=70.0, w_res=w_res),
+            ],
+            'gemini:' + leg_g1: [
+                dict(at=now_ts - 1500, s_rem=88.0, s_res=s_res, w_rem=92.0, w_res=w_res),
+            ],
+            'codex:' + leg_x1: [
+                dict(at=now_ts - 1000, s_rem=75.0, s_res=s_res, w_rem=80.0, w_res=w_res),
+            ],
+        })
+
+        # Set up observed accounts: TeamAI Claude (c1, c2), standalone Gemini email (g1), Codex CLI (x1)
+        future_ms = int((now_ts + 3600) * 1000)
+        gem_dir = self.root / '.gemini'
+        gem_dir.mkdir(exist_ok=True)
+        (gem_dir / 'oauth_creds.json').write_text(json.dumps(dict(
+            access_token='ya29.mig-gem-token',
+            expiry_date=future_ms,
+        )))
+        (gem_dir / 'google_accounts.json').write_text(json.dumps(dict(active=g1_email)))
+
+        team_payload = dict(providers=dict(claude=dict(accounts=[
+            dict(id=c2_raw, enabled=True, measuredAt=now_dt.isoformat().replace('+00:00', 'Z'),
+                 plan='default_claude_max_5x',
+                 windows={'5h': dict(usage=0.40, resetsAt=s_res_iso), '7d': dict(usage=0.30, resetsAt=w_res_iso)}),
+            dict(id=c1_raw, enabled=True, measuredAt=now_dt.isoformat().replace('+00:00', 'Z'),
+                 plan='default_claude_max_20x',
+                 windows={'5h': dict(usage=0.25, resetsAt=s_res_iso), '7d': dict(usage=0.20, resetsAt=w_res_iso)}),
+        ])))
+        gem_quota_resp = dict(
+            payload=dict(groups=[dict(displayName='Gemini Models', buckets=[
+                dict(bucketId='g-5h', window='5h', remainingFraction=0.72, resetTime=s_res_iso),
+                dict(bucketId='g-7d', window='weekly', remainingFraction=0.80, resetTime=w_res_iso),
+            ])]),
+            project_hash=None,
+            legacy_project_hash=None,
+            plan_fields=dict(geminiPlan='AI Pro'),
+        )
+
+        def make_codex_cli():
+            return u.cli_quota(dict(accountId=x1_raw, rateLimits=dict(
+                limitId='codex', planType='pro',
+                primary=dict(windowDurationMins=300, usedPercent=35, resetsAt=int(s_res)),
+                secondary=dict(windowDurationMins=10080, usedPercent=25, resetsAt=int(w_res)),
+            )), now_ts)
+
+        def run_migration(payload_override=None):
+            with patch.dict(os.environ, {'AIUSAGEBOARD_SALT_FILE': '', 'CLAUDE_CONFIG_DIR': ''}), \
+                    patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', mig_state), \
+                    patch.object(u, 'fetch_teamai_usage', return_value=team_payload if payload_override is None else payload_override), \
+                    patch.object(u, 'current_claude_accounts', return_value=[]), \
+                    patch.object(u, 'fetch_gemini_oauth_quota', return_value=gem_quota_resp), \
+                    patch.object(u, 'current_codex', side_effect=make_codex_cli):
+                return u.local(read_cli=True, history_file=mig_hist)
+
+        # First run after upgrade: migrates observed accounts cleanly
+        summary1 = run_migration()
+        self.assertTrue(mig_salt.exists())
+        self.assertEqual(stat.S_IMODE(mig_salt.stat().st_mode), 0o600)
+        salt_bytes, pers = u.load_or_create_salt(salt_file=mig_salt)
+        self.assertTrue(pers)
+
+        hmac_c1 = u.digest(c1_raw, salt=salt_bytes)
+        hmac_c2 = u.digest(c2_raw, salt=salt_bytes)
+        hmac_c_unobs = u.digest(c_unobs_raw, salt=salt_bytes)
+        hmac_g1 = u.digest(g1_raw, salt=salt_bytes)
+        hmac_x1 = u.digest(x1_raw, salt=salt_bytes)
+
+        # Output preserves exact ordering (c1 slot 0 before c2 slot 2), display codes, generations (aliases!), and history
+        claude_rows = [r for r in summary1['rows'] if r['service'] == 'Claude']
+        gemini_rows = [r for r in summary1['rows'] if r['service'] == 'Gemini']
+        codex_rows = summary1['codex']
+        self.assertEqual([r['code'] for r in claude_rows], ['C1A2B3', 'C2D3E4'])
+        self.assertEqual([r['generation'] for r in claude_rows], ['11' * 16, '33' * 16])
+        self.assertEqual(len(claude_rows[0]['shortHistory']), 3)
+        self.assertEqual([pt['rem'] for pt in claude_rows[0]['shortHistory']], [90.0, 82.0, 75.0])
+        self.assertEqual(gemini_rows[0]['code'], 'G1H2J3')
+        self.assertEqual(gemini_rows[0]['generation'], '44' * 16)
+        self.assertEqual([pt['rem'] for pt in gemini_rows[0]['shortHistory']], [88.0, 72.0])
+        self.assertEqual(codex_rows[0]['slot'], 0)
+        self.assertEqual(codex_rows[0]['code'], 'X1M2N3')
+        self.assertEqual(codex_rows[0]['generation'], '66' * 16)
+        self.assertEqual([pt['rem'] for pt in codex_rows[0]['shortHistory']], [75.0, 65.0])
+
+        # Verify on-disk files: 0o600 perms, legacy observed keys removed, unobserved legacy keys preserved
+        for fname in ('claude-slots.json', 'gemini-slots.json', 'codex-slots.json', 'display-codes.json'):
+            fpath = mig_state / fname
+            self.assertEqual(stat.S_IMODE(fpath.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(mig_hist.stat().st_mode), 0o600)
+
+        c_slots = json.loads((mig_state / 'claude-slots.json').read_text())
+        self.assertEqual(c_slots, {hmac_c1: 0, leg_c_unobs: 1, hmac_c2: 2})
+        g_slots = json.loads((mig_state / 'gemini-slots.json').read_text())
+        self.assertEqual(g_slots, {hmac_g1: 0, leg_g_unobs: 1})
+        x_slots = json.loads((mig_state / 'codex-slots.json').read_text())
+        self.assertEqual(x_slots, {hmac_x1: 0, leg_x_unobs: 1})
+
+        reg = json.loads((mig_state / 'display-codes.json').read_text())
+        self.assertNotIn('claude:' + leg_c1, reg)
+        self.assertNotIn('claude:' + leg_c2, reg)
+        self.assertNotIn('gemini:' + leg_g1, reg)
+        self.assertNotIn('codex:' + leg_x1, reg)
+        self.assertEqual(reg['claude:' + hmac_c1], dict(code='C1A2B3', generation='11' * 16))
+        self.assertEqual(reg['claude:' + hmac_c2], dict(code='C2D3E4', generation='33' * 16))
+        self.assertEqual(reg['gemini:' + hmac_g1], dict(code='G1H2J3', generation='44' * 16))
+        self.assertEqual(reg['codex:' + hmac_x1], dict(code='X1M2N3', generation='66' * 16))
+        # Unobserved legacy entries remain untouched
+        self.assertEqual(reg['claude:' + leg_c_unobs], dict(code='C9Z8Y7', generation='22' * 16))
+        self.assertEqual(reg['gemini:' + leg_g_unobs], dict(code='G9K8L7', generation='55' * 16))
+        self.assertEqual(reg['codex:' + leg_x_unobs], dict(code='X9P8Q7', generation='77' * 16))
+
+        hist_after, _ = u.load_quota_history(mig_hist)
+        self.assertNotIn('claude:' + leg_c1, hist_after)
+        self.assertNotIn('gemini:' + leg_g1, hist_after)
+        self.assertNotIn('codex:' + leg_x1, hist_after)
+        self.assertIn('claude:' + hmac_c1, hist_after)
+        self.assertIn('gemini:' + hmac_g1, hist_after)
+        self.assertIn('codex:' + hmac_x1, hist_after)
+        self.assertIn('claude:' + leg_c_unobs, hist_after)
+        # No raw email or internal hash fields leaked anywhere
+        for blob in (json.dumps(summary1), mig_hist.read_text(), (mig_state / 'display-codes.json').read_text()):
+            self.assertNotIn(g1_email, blob)
+            self.assertNotIn('_legacy_hash', blob)
+
+        # Second run: idempotent
+        summary2 = run_migration()
+        self.assertEqual([r['code'] for r in summary2['rows'] if r['service'] == 'Claude'], ['C1A2B3', 'C2D3E4'])
+        self.assertEqual(len([r for r in summary2['rows'] if r['service'] == 'Claude'][0]['shortHistory']), 3)
+
+        # Third run: previously unobserved account appears -> migrates seamlessly keeping slot 1, code, generation, history
+        payload_with_unobs = dict(providers=dict(claude=dict(accounts=[
+            dict(id=c_unobs_raw, enabled=True, measuredAt=now_dt.isoformat().replace('+00:00', 'Z'),
+                 windows={'5h': dict(usage=0.35, resetsAt=s_res_iso), '7d': dict(usage=0.35, resetsAt=w_res_iso)}),
+            dict(id=c1_raw, enabled=True, measuredAt=now_dt.isoformat().replace('+00:00', 'Z'),
+                 windows={'5h': dict(usage=0.25, resetsAt=s_res_iso), '7d': dict(usage=0.20, resetsAt=w_res_iso)}),
+        ])))
+        summary3 = run_migration(payload_override=payload_with_unobs)
+        c_rows3 = [r for r in summary3['rows'] if r['service'] == 'Claude']
+        self.assertEqual([r['code'] for r in c_rows3], ['C1A2B3', 'C9Z8Y7'])
+        self.assertEqual([r['generation'] for r in c_rows3], ['11' * 16, '22' * 16])
+        self.assertEqual([pt['rem'] for pt in c_rows3[1]['shortHistory']], [70.0, 65.0])
+        c_slots3 = json.loads((mig_state / 'claude-slots.json').read_text())
+        self.assertEqual(c_slots3, {hmac_c1: 0, hmac_c_unobs: 1, hmac_c2: 2})
+        reg3 = json.loads((mig_state / 'display-codes.json').read_text())
+        self.assertNotIn('claude:' + leg_c_unobs, reg3)
+        self.assertEqual(reg3['claude:' + hmac_c_unobs], dict(code='C9Z8Y7', generation='22' * 16))
+        hist3, _ = u.load_quota_history(mig_hist)
+        self.assertNotIn('claude:' + leg_c_unobs, hist3)
+        self.assertIn('claude:' + hmac_c_unobs, hist3)
+
+        # Edge case: BOTH legacy and new HMAC keys already present -> preserves new value, removes legacy, compacts slots, deduplicates timestamps
+        both_dir = self.root / 'both-exist'
+        both_dir.mkdir(mode=0o700)
+        both_slots = both_dir / 'claude-slots.json'
+        u.atomic(both_slots, {leg_c1: 0, leg_c_unobs: 1, hmac_c1: 2})
+        ordered = u.service_slots([dict(_hash=hmac_c1, _legacy_hash=leg_c1)], both_slots)
+        self.assertEqual(len(ordered), 1)
+        compacted = json.loads(both_slots.read_text())
+        self.assertNotIn(leg_c1, compacted)
+        self.assertEqual(sorted(compacted.values()), [0, 1])
+        self.assertEqual(compacted, {leg_c_unobs: 0, hmac_c1: 1})
+
+        both_reg = both_dir / 'display-codes.json'
+        u.atomic(both_reg, {
+            'claude:' + leg_c1: dict(code='OLD123', generation='aa' * 16),
+            'claude:' + hmac_c1: dict(code='NEW456', generation='bb' * 16),
+        })
+        b_rows = [{}]
+        u.bind_rows(b_rows, [], {0: 'claude:' + hmac_c1}, both_reg,
+                    legacy_map={'claude:' + hmac_c1: 'claude:' + leg_c1})
+        self.assertEqual(b_rows[0], dict(code='NEW456', generation='bb' * 16))
+        reg_merged = json.loads(both_reg.read_text())
+        self.assertEqual(reg_merged, {'claude:' + hmac_c1: dict(code='NEW456', generation='bb' * 16)})
+
+        both_hist = both_dir / 'quota-history.json'
+        u.save_quota_history(both_hist, {
+            'claude:' + leg_c1: [
+                dict(at=now_ts - 2000, s_rem=95.0, s_res=s_res),
+                dict(at=now_ts - 1000, s_rem=81.0, s_res=s_res),  # collides with existing
+            ],
+            'claude:' + hmac_c1: [
+                dict(at=now_ts - 1000, s_rem=80.0, s_res=s_res),  # existing preferred
+                dict(at=now_ts - 500, s_rem=70.0, s_res=s_res),
+            ],
+        })
+        h_row = dict(at=now_ts, service='Claude', short=dict(left=60.0, reset=s_res))
+        u.update_quota_history(
+            [h_row], [], {0: 'claude:' + hmac_c1}, codex_base=1, now_ts=now_ts,
+            history_file=both_hist, legacy_map={'claude:' + hmac_c1: 'claude:' + leg_c1},
+        )
+        self.assertEqual([pt['rem'] for pt in h_row['shortHistory']], [95.0, 80.0, 70.0, 60.0])
+        merged_hist, _ = u.load_quota_history(both_hist)
+        self.assertNotIn('claude:' + leg_c1, merged_hist)
+        self.assertEqual(len(merged_hist['claude:' + hmac_c1]), 4)
+
+        # Symlinked slots / display-codes files are never overwritten
+        sym_target = self.root / 'protected-target.json'
+        sym_target.write_text('{"sentinel":1}')
+        sym_slots = both_dir / 'sym-slots.json'
+        sym_slots.symlink_to(sym_target)
+        u.service_slots([dict(_hash=hmac_c1, _legacy_hash=leg_c1)], sym_slots)
+        self.assertEqual(sym_target.read_text(), '{"sentinel":1}')
+        sym_reg = both_dir / 'sym-display.json'
+        sym_reg.symlink_to(sym_target)
+        with self.assertRaises(OSError):
+            u.bind_rows([{}], [], {0: 'claude:' + hmac_c1}, sym_reg)
+        self.assertEqual(sym_target.read_text(), '{"sentinel":1}')
+
+    def test_slots_atomic_failure_no_mutation_or_slot_leak(self):
+        # 1. service_slots() must not leak temporary '_slot' key on atomic() OSError
+        s_path = self.root / 'fail-slots' / 'claude-slots.json'
+        s_rows = [
+            dict(_hash=u.digest('svc-a'), _legacy_hash=u.legacy_digest('svc-a'), service='Claude'),
+            dict(_hash=u.digest('svc-b'), _legacy_hash=u.legacy_digest('svc-b'), service='Claude'),
+        ]
+        with patch.object(u, 'atomic', side_effect=OSError('write failed')):
+            with self.assertRaises(OSError):
+                u.service_slots(s_rows, s_path)
+        for row in s_rows:
+            self.assertNotIn('_slot', row)
+            self.assertIn('_hash', row)
+            self.assertIn('_legacy_hash', row)
+
+        # 2. codex_slots() must not pop hashes or pollute bindings/legacy_bindings when atomic() raises OSError
+        c_path = self.root / 'fail-slots' / 'codex-slots.json'
+        c_rows = [
+            dict(_hash=u.digest('cx-a'), _legacy_hash=u.legacy_digest('cx-a'), at=1000.0),
+            dict(_hash=u.digest('cx-b'), _legacy_hash=u.legacy_digest('cx-b'), at=1001.0),
+        ]
+        bindings = {0: 'claude:existing'}
+        legacy_bindings = {'claude:existing': 'claude:old'}
+        with patch.object(u, 'atomic', side_effect=OSError('write failed')):
+            with self.assertRaises(OSError):
+                u.codex_slots(c_rows, c_path, bindings=bindings, base=1, legacy_bindings=legacy_bindings)
+        self.assertEqual(bindings, {0: 'claude:existing'})
+        self.assertEqual(legacy_bindings, {'claude:existing': 'claude:old'})
+        for row in c_rows:
+            self.assertNotIn('slot', row)
+            self.assertIn('_hash', row)
+            self.assertIn('_legacy_hash', row)
 
 
 if __name__ == '__main__':

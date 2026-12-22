@@ -8,6 +8,7 @@ try:
 except ImportError:
     fcntl = None
 import hashlib
+import hmac
 import http.client
 import json
 import math
@@ -44,17 +45,38 @@ HISTORY_DEBOUNCE_SECONDS = 60
 HISTORY_OUTPUT_MAX_POINTS = 48
 SHORT_WINDOW_SECONDS = 18000
 WEEK_WINDOW_SECONDS = 604800
-_ANON_HISTORY_KEY_RE = re.compile(r'^(claude|gemini|codex):[A-Za-z0-9_-]{1,128}$')
+SALT_BYTES = 32
+_SALT_HEX_RE = re.compile(r'^[0-9a-fA-F]{64}$')
+_HISTORY_KEY_RE = re.compile(r'^(claude|gemini|codex):[A-Za-z0-9_-]{1,128}$')
+_ACTIVE_SALT = None
+_EPHEMERAL_SALT = None
 
 
 def atomic(path, value):
+    path = _valid_abs_path(path)
+    if path is None:
+        raise ValueError('invalid atomic target path')
+    if not _validate_safe_parent(path.parent, create=True):
+        raise OSError('unsafe parent directory')
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise OSError('refusing to overwrite non-regular file')
+    except FileNotFoundError:
+        pass
     data = json.dumps(value, allow_nan=False).encode()
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         try:
+            os.fchmod(f.fileno(), 0o600)
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+            try:
+                st = os.lstat(path)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise OSError('refusing to overwrite non-regular file')
+            except FileNotFoundError:
+                pass
             os.replace(f.name, path)
         finally:
             Path(f.name).unlink(missing_ok=True)
@@ -95,8 +117,196 @@ def team_window(windows, key):
     return None
 
 
-def digest(s):
-    return hashlib.sha256(s.encode()).hexdigest()
+def _ephemeral_salt():
+    global _EPHEMERAL_SALT
+    if _EPHEMERAL_SALT is None:
+        _EPHEMERAL_SALT = secrets.token_bytes(SALT_BYTES)
+    return _EPHEMERAL_SALT
+
+
+def salt_file_path(salt_file=None):
+    """Resolve local device salt file path with test/env isolation.
+
+    Returns None if an explicit override or AIUSAGEBOARD_SALT_FILE is relative
+    or contains '..' segments, so invalid overrides never touch the default file.
+    """
+    if salt_file is not None:
+        return _valid_abs_path(salt_file)
+    override = os.environ.get('AIUSAGEBOARD_SALT_FILE')
+    if override is not None and override.strip():
+        return _valid_abs_path(override)
+    return _valid_abs_path(STATE / 'hash-salt')
+
+
+def _read_salt_file(path):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return 'missing', None
+    except OSError:
+        return 'invalid', None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return 'invalid', None
+
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return 'missing', None
+    except OSError:
+        return 'invalid', None
+    try:
+        f_st = os.fstat(fd)
+        if not stat.S_ISREG(f_st.st_mode):
+            return 'invalid', None
+        if f_st.st_uid != os.geteuid():
+            return 'invalid', None
+        if stat.S_IMODE(f_st.st_mode) & 0o077:
+            return 'invalid', None
+        if f_st.st_size > 128:
+            return 'invalid', None
+        raw = bytearray()
+        while len(raw) <= 128:
+            chunk = os.read(fd, 129 - len(raw))
+            if not chunk:
+                break
+            raw.extend(chunk)
+        if len(raw) == 0:
+            return 'empty', None
+        if len(raw) > 128:
+            return 'invalid', None
+    except OSError:
+        return 'invalid', None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        text = raw.decode('ascii').rstrip('\r\n')
+    except UnicodeDecodeError:
+        return 'invalid', None
+    if not _SALT_HEX_RE.fullmatch(text):
+        return 'invalid', None
+    salt_bytes = bytes.fromhex(text)
+    if len(salt_bytes) != SALT_BYTES:
+        return 'invalid', None
+    return 'ok', salt_bytes
+
+
+def load_or_create_salt(salt_file=None):
+    """Load or atomically create a 32-byte per-device HMAC salt (0o600, 64-char hex).
+
+    Returns (salt_bytes, persistent). When the salt file cannot be safely read or
+    created (invalid override, symlink, unsafe permissions, read-only disk), falls
+    back to an in-memory ephemeral random key with persistent=False so collection
+    succeeds without polluting persistent state files.
+    """
+    path = salt_file_path(salt_file)
+    if path is None:
+        return _ephemeral_salt(), False
+
+    parent_status, _ = _inspect_safe_parent(path.parent)
+    if parent_status == 'unsafe':
+        return _ephemeral_salt(), False
+
+    if parent_status == 'ok':
+        status, existing = _read_salt_file(path)
+        if status == 'ok':
+            return existing, True
+        if status != 'missing':
+            return _ephemeral_salt(), False
+
+    if not _validate_safe_parent(path.parent, create=True):
+        return _ephemeral_salt(), False
+
+    salt_bytes = secrets.token_bytes(SALT_BYTES)
+    payload = salt_bytes.hex().encode('ascii')
+    flags = os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | os.O_WRONLY
+    tmp_path = None
+    fd = None
+    try:
+        for _ in range(8):
+            candidate = path.parent / f'.{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp'
+            try:
+                fd = os.open(candidate, flags, 0o600)
+                tmp_path = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd is None or tmp_path is None:
+            return _ephemeral_salt(), False
+
+        os.fchmod(fd, 0o600)
+        view = memoryview(payload)
+        written = 0
+        while written < len(payload):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError('short write')
+            written += n
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+
+        try:
+            os.link(tmp_path, path)
+        except FileExistsError:
+            status, existing = _read_salt_file(path)
+            if status == 'ok':
+                return existing, True
+            return _ephemeral_salt(), False
+        return salt_bytes, True
+    except OSError:
+        return _ephemeral_salt(), False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+@contextmanager
+def _use_salt(salt_bytes):
+    global _ACTIVE_SALT
+    prev = _ACTIVE_SALT
+    _ACTIVE_SALT = salt_bytes
+    try:
+        yield salt_bytes
+    finally:
+        _ACTIVE_SALT = prev
+
+
+@contextmanager
+def _ensure_active_salt(salt_file=None):
+    if _ACTIVE_SALT is not None and salt_file is None:
+        yield _ACTIVE_SALT
+        return
+    salt_bytes, _ = load_or_create_salt(salt_file=salt_file)
+    with _use_salt(salt_bytes):
+        yield salt_bytes
+
+
+def legacy_digest(s):
+    """Legacy unsalted SHA-256 digest used in v1.2.0-v1.3.0 (in-memory migration lookup only)."""
+    return hashlib.sha256(s.encode('utf-8')).hexdigest()
+
+
+def digest(s, salt=None):
+    """Per-device salted HMAC-SHA256 hex digest."""
+    if salt is None:
+        if _ACTIVE_SALT is not None:
+            salt = _ACTIVE_SALT
+        else:
+            salt, _ = load_or_create_salt()
+    return hmac.new(salt, s.encode('utf-8'), hashlib.sha256).hexdigest()
 
 
 def _valid_token_str(token):
@@ -176,23 +386,66 @@ def gemini_plan_fields(tier=None):
     return {}
 
 
-def service_slots(rows, path):
-    if not rows:
-        return []
-    slots = json.loads(path.read_bytes()) if path.exists() else {}
+def _compact_slots(slots):
+    return {k: idx for idx, (k, _) in enumerate(sorted(slots.items(), key=lambda item: item[1]))}
+
+
+def _apply_slot_migration(slots, rows):
+    changed = False
+    needs_compact = False
+    for row in rows:
+        key = row['_hash']
+        legacy = row.get('_legacy_hash')
+        if legacy and legacy != key and legacy in slots:
+            if key not in slots:
+                slots[key] = slots.pop(legacy)
+            else:
+                slots.pop(legacy)
+                needs_compact = True
+            changed = True
+    if needs_compact:
+        slots = _compact_slots(slots)
+    return slots, changed
+
+
+def _load_slots_file(path):
+    status, raw = _safe_read_regular_file(path, MAX_META_BYTES)
+    if status == 'unsafe':
+        return None, False
+    if status == 'missing':
+        return {}, True
+    if status != 'ok':
+        raise ValueError()
+    slots = json.loads(raw)
     if (not isinstance(slots, dict) or any(type(i) is not int for i in slots.values())
             or sorted(slots.values()) != list(range(len(slots)))):
         raise ValueError()
-    initial = len(slots)
-    for row in rows:
-        key = row['_hash']
-        row['_slot'] = slots.setdefault(key, len(slots))
-    if initial != len(slots):
-        atomic(path, slots)
-    ordered = sorted(rows, key=lambda row: row['_slot'])
-    for row in ordered:
-        row.pop('_slot', None)
-    return ordered
+    return slots, True
+
+
+def service_slots(rows, path, *, writable=True):
+    if not rows:
+        return []
+    if not writable:
+        return list(rows)
+    path = _valid_abs_path(path)
+    if path is None:
+        return list(rows)
+    with _file_lock(path) as acquired:
+        if not acquired:
+            return list(rows)
+        slots, ok = _load_slots_file(path)
+        if not ok:
+            return list(rows)
+        slots, migrated = _apply_slot_migration(slots, rows)
+        initial = len(slots)
+        indexed = []
+        for row in rows:
+            key = row['_hash']
+            indexed.append((slots.setdefault(key, len(slots)), row))
+        if migrated or initial != len(slots):
+            atomic(path, slots)
+    return [row for _, row in sorted(indexed, key=lambda item: item[0])]
 
 
 def _read_claude_account_ids(config_file):
@@ -248,15 +501,18 @@ def _extract_claude_oauth(raw, now=None, fallback_ids=None):
         elif ou_ok and not au_ok and fb_au_ok and (not fb_ou_ok or fb_ou == ou):
             au, au_ok = fb_au, True
     if au_ok and ou_ok:
-        account_hash, has_identity = digest(au + ':' + ou), True
+        raw_id, has_identity = au + ':' + ou, True
     elif au_ok:
-        account_hash, has_identity = digest('claude-oauth:' + au), True
+        raw_id, has_identity = 'claude-oauth:' + au, True
     elif ou_ok:
-        account_hash, has_identity = digest('claude-oauth-org:' + ou), True
+        raw_id, has_identity = 'claude-oauth-org:' + ou, True
     else:
-        account_hash, has_identity = digest('claude-oauth:local'), False
+        raw_id, has_identity = 'claude-oauth:local', False
+    account_hash = digest(raw_id)
+    legacy_hash = legacy_digest(raw_id)
     plan_fields = claude_plan_fields(oauth.get('rateLimitTier'), oauth.get('subscriptionType'))
-    return dict(token=token, hash=account_hash, has_identity=has_identity, plan_fields=plan_fields)
+    return dict(token=token, hash=account_hash, legacy_hash=legacy_hash,
+                has_identity=has_identity, plan_fields=plan_fields)
 
 
 def _record_keychain_backoff(backoff_file, until):
@@ -403,7 +659,7 @@ def fetch_claude_oauth_usage(token, timeout=8):
         return None
 
 
-def parse_claude_oauth_usage(payload, at, account_hash, plan_fields=None):
+def parse_claude_oauth_usage(payload, at, account_hash, plan_fields=None, legacy_hash=None):
     """Keep only allowlisted quota windows and plan metadata from OAuth usage response."""
     if not isinstance(payload, dict):
         return None
@@ -418,6 +674,8 @@ def parse_claude_oauth_usage(payload, at, account_hash, plan_fields=None):
         return None
     row = dict(at=at, service='Claude', sourceLabel='Claude Code',
                _hash=account_hash, short=short, week=week)
+    if legacy_hash:
+        row['_legacy_hash'] = legacy_hash
     if isinstance(plan_fields, dict):
         for key in ('claudeTier', 'claudePlan'):
             if key in plan_fields:
@@ -433,7 +691,9 @@ def current_claude_oauth(home=None, state_dir=None):
     payload = fetch_claude_oauth_usage(creds['token'])
     if payload is None:
         return None
-    return parse_claude_oauth_usage(payload, time.time(), creds['hash'], creds.get('plan_fields'))
+    return parse_claude_oauth_usage(
+        payload, time.time(), creds['hash'], creds.get('plan_fields'),
+        legacy_hash=creds.get('legacy_hash'))
 
 
 def current_claude_accounts(home=None, state_dir=None, skip_hashes=None, require_identity=False):
@@ -447,14 +707,16 @@ def current_claude_accounts(home=None, state_dir=None, skip_hashes=None, require
         payload = fetch_claude_oauth_usage(creds['token'])
         if payload is None:
             continue
-        row = parse_claude_oauth_usage(payload, time.time(), creds['hash'], creds.get('plan_fields'))
+        row = parse_claude_oauth_usage(
+            payload, time.time(), creds['hash'], creds.get('plan_fields'),
+            legacy_hash=creds.get('legacy_hash'))
         if row is not None:
             rows.append(row)
     return rows
 
 
-def _jwt_subject_hash(id_token):
-    """Extract a stable hashed identity from a JWT payload in memory. Never return raw claims."""
+def _jwt_subject_hashes(id_token):
+    """Extract stable (hmac_hash, legacy_hash) from a JWT payload in memory. Never return raw claims."""
     if not isinstance(id_token, str):
         return None
     parts = id_token.split('.')
@@ -468,13 +730,20 @@ def _jwt_subject_hash(id_token):
         for key in ('sub', 'email'):
             val = claims.get(key)
             if isinstance(val, str) and val.strip():
-                return digest('gemini-jwt-' + key + ':' + val.strip().lower())
+                raw = 'gemini-jwt-' + key + ':' + val.strip().lower()
+                return digest(raw), legacy_digest(raw)
     except (ValueError, TypeError, UnicodeDecodeError):
         return None
     return None
 
 
-def _read_gemini_active_account_hash(gemini_dir):
+def _jwt_subject_hash(id_token):
+    """Extract a stable hashed identity from a JWT payload in memory. Never return raw claims."""
+    pair = _jwt_subject_hashes(id_token)
+    return pair[0] if pair is not None else None
+
+
+def _read_gemini_active_account_hashes(gemini_dir):
     raw = _safe_read_file(gemini_dir / 'google_accounts.json', MAX_META_BYTES)
     if raw is None:
         return None
@@ -482,13 +751,19 @@ def _read_gemini_active_account_hash(gemini_dir):
         data = json.loads(raw)
         active = data.get('active') if isinstance(data, dict) else None
         if isinstance(active, str) and active.strip():
-            return digest('gemini-account:' + active.strip().lower())
+            raw_id = 'gemini-account:' + active.strip().lower()
+            return digest(raw_id), legacy_digest(raw_id)
     except (ValueError, TypeError):
         pass
     return None
 
 
-def _extract_gemini_oauth(raw, now=None, active_account_hash=None):
+def _read_gemini_active_account_hash(gemini_dir):
+    pair = _read_gemini_active_account_hashes(gemini_dir)
+    return pair[0] if pair is not None else None
+
+
+def _extract_gemini_oauth(raw, now=None, active_account_hash=None, active_account_legacy_hash=None):
     """Parse local Gemini CLI OAuth credentials in memory. Never persist or expose tokens."""
     if not isinstance(raw, dict):
         return None
@@ -502,14 +777,15 @@ def _extract_gemini_oauth(raw, now=None, active_account_hash=None):
         expires = raw.get('expiresAt')
     if not _check_expiry(expires, now=now):
         return None
-    jwt_hash = _jwt_subject_hash(raw.get('id_token'))
-    if jwt_hash:
-        account_hash, has_identity = jwt_hash, True
+    jwt_pair = _jwt_subject_hashes(raw.get('id_token'))
+    if jwt_pair:
+        account_hash, legacy_hash, has_identity = jwt_pair[0], jwt_pair[1], True
     elif active_account_hash:
-        account_hash, has_identity = active_account_hash, True
+        account_hash, legacy_hash, has_identity = active_account_hash, active_account_legacy_hash, True
     else:
-        account_hash, has_identity = digest('gemini-oauth:local'), False
-    return dict(token=token, hash=account_hash, has_identity=has_identity)
+        raw_local = 'gemini-oauth:local'
+        account_hash, legacy_hash, has_identity = digest(raw_local), legacy_digest(raw_local), False
+    return dict(token=token, hash=account_hash, legacy_hash=legacy_hash, has_identity=has_identity)
 
 
 def read_gemini_oauth_credentials(home=None, now=None):
@@ -522,8 +798,13 @@ def read_gemini_oauth_credentials(home=None, now=None):
     if raw is None:
         return None
     try:
-        active_hash = _read_gemini_active_account_hash(gemini_dir)
-        return _extract_gemini_oauth(json.loads(raw), now=now, active_account_hash=active_hash)
+        active_pair = _read_gemini_active_account_hashes(gemini_dir)
+        active_hash = active_pair[0] if active_pair is not None else None
+        active_legacy = active_pair[1] if active_pair is not None else None
+        return _extract_gemini_oauth(
+            json.loads(raw), now=now,
+            active_account_hash=active_hash,
+            active_account_legacy_hash=active_legacy)
     except (ValueError, TypeError):
         return None
 
@@ -586,8 +867,13 @@ def fetch_gemini_oauth_quota(token, timeout=8):
         token, quota_body, timeout=remaining)
     if quota_resp is None:
         return None
-    return dict(payload=quota_resp, project_hash=digest('gemini-project:' + project_id) if project_id else None,
-                plan_fields=plan_fields)
+    proj_raw = ('gemini-project:' + project_id) if project_id else None
+    return dict(
+        payload=quota_resp,
+        project_hash=digest(proj_raw) if proj_raw else None,
+        legacy_project_hash=legacy_digest(proj_raw) if proj_raw else None,
+        plan_fields=plan_fields,
+    )
 
 
 def _pick_conservative(candidates):
@@ -596,7 +882,7 @@ def _pick_conservative(candidates):
     return min(candidates, key=lambda w: (w['left'], -(w['reset'] if w['reset'] is not None else -1)))
 
 
-def parse_gemini_oauth_quota(payload, at, account_hash, plan_fields=None):
+def parse_gemini_oauth_quota(payload, at, account_hash, plan_fields=None, legacy_hash=None):
     """Keep only allowlisted Gemini quota windows and plan metadata."""
     if not isinstance(payload, dict):
         return None
@@ -647,6 +933,8 @@ def parse_gemini_oauth_quota(payload, at, account_hash, plan_fields=None):
         return None
     row = dict(at=at, service='Gemini', sourceLabel='Gemini CLI',
                _hash=account_hash, short=short, week=week)
+    if legacy_hash:
+        row['_legacy_hash'] = legacy_hash
     if isinstance(plan_fields, dict) and 'geminiPlan' in plan_fields:
         row['geminiPlan'] = plan_fields['geminiPlan']
     return row
@@ -661,10 +949,13 @@ def current_gemini_oauth(home=None, now=None):
     if fetched is None:
         return None
     account_hash = creds['hash']
+    legacy_hash = creds.get('legacy_hash')
     if not creds.get('has_identity') and fetched.get('project_hash'):
         account_hash = fetched['project_hash']
+        legacy_hash = fetched.get('legacy_project_hash')
     return parse_gemini_oauth_quota(
-        fetched['payload'], time.time(), account_hash, fetched.get('plan_fields'))
+        fetched['payload'], time.time(), account_hash, fetched.get('plan_fields'),
+        legacy_hash=legacy_hash)
 
 
 LEADING_CONTAINERS = frozenset({
@@ -1036,23 +1327,32 @@ def codex_instant(stamp):
     return epoch(base + '.' + fraction[:6] + zone), int(fraction[6:])
 
 
-def quota_account(payload, limits):
+def _quota_account_hashes(payload, limits):
     # Optional per-observation evidence only. A creator can differ after resume.
     value = limits.get('account_id')
     if (isinstance(value, str) and value.strip() and value == value.strip()
             and payload.get('account_id', value) == value):
-        return digest(value)
-    return None
+        return digest(value), legacy_digest(value)
+    return None, None
+
+
+def quota_account(payload, limits):
+    return _quota_account_hashes(payload, limits)[0]
 
 
 def scan(home, now, audit=None, sessions_out=None):
+    with _ensure_active_salt():
+        return _scan_impl(home, now, audit=audit, sessions_out=sessions_out)
+
+
+def _scan_impl(home, now, audit=None, sessions_out=None):
     start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
     today = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     period = now.date() - dt.timedelta(days=83)
     cutoff = dt.datetime.combine(period, dt.time.min, tzinfo=now.tzinfo).timestamp()
     thirty_days_ago = now.timestamp() - 30 * 86400
     current_user = home.name
-    records, quotas, quota_times = {}, {}, {}
+    records, quotas, quota_times, codex_legacy = {}, {}, {}, {}
     claude_session_names, codex_session_names, gemini_session_names = {}, {}, {}
     readings = []
     quota_start = min(start, now.timestamp() - 7 * 86400)
@@ -1171,7 +1471,9 @@ def scan(home, now, audit=None, sessions_out=None):
                             elif not claude and p['type'] == 'token_count':
                                 instant = (t, remainder)
                                 limits = p.get('rate_limits')
-                                account = quota_account(p, limits) if isinstance(limits, dict) else None
+                                account, legacy_account = _quota_account_hashes(p, limits) if isinstance(limits, dict) else (None, None)
+                                if account is not None and legacy_account is not None:
+                                    codex_legacy[account] = legacy_account
                                 info = p.get('info')
                                 totals = info.get('total_token_usage') if isinstance(info, dict) else None
                                 total = totals.get('total_tokens') if isinstance(totals, dict) else None
@@ -1421,7 +1723,8 @@ def scan(home, now, audit=None, sessions_out=None):
         sessions_out.extend(result_sessions)
 
     return dict(at=now.timestamp(), day=cost(today), month=cost(start), daily=daily), [
-        dict(quotas[k], _hash=k) if k else dict(quotas[k], accountUnverified=True)
+        (dict(quotas[k], _hash=k, _legacy_hash=codex_legacy[k]) if k in codex_legacy
+         else dict(quotas[k], _hash=k)) if k else dict(quotas[k], accountUnverified=True)
         for k in sorted(quotas, key=lambda key: (key is None, key))]
 
 
@@ -1589,7 +1892,8 @@ def parse_teamai_usage(payload):
             if short is None and week is None:
                 continue
             h = digest(aid)
-            row = dict(at=at, service='Claude', _hash=h, short=short, week=week)
+            legacy_h = legacy_digest(aid)
+            row = dict(at=at, service='Claude', _hash=h, _legacy_hash=legacy_h, short=short, week=week)
             row.update(claude_plan_fields(a.get('plan'), a.get('subscriptionType')))
             claude_rows.append(row)
             dedup_hashes.add(h)
@@ -1637,7 +1941,7 @@ def cli_quota(result, at):
     if (not isinstance(account, str) or not account.strip() or account != account.strip()
             or not isinstance(limits, dict) or limits.get('limitId') != 'codex'):
         return None
-    row = dict(at=at, _hash=digest(account), cliSnapshot=True)
+    row = dict(at=at, _hash=digest(account), _legacy_hash=legacy_digest(account), cliSnapshot=True)
     plans = {'free': 'Free', 'go': 'Go', 'plus': 'Plus', 'pro': 'Pro', 'team': 'Team',
              'business': 'Business', 'enterprise': 'Enterprise', 'edu': 'Edu'}
     plan = limits.get('planType')
@@ -1722,33 +2026,71 @@ def current_codex():
 def with_current_quota(rows, current):
     if current is None:
         return rows
-    # Replace the entire matching row. No attribution of anonymous observations
+    # Replace the entire matching row. No attribution of unverified observations
     # to this account, including during switches or when one window is absent.
     return [r for r in rows if '_hash' in r and r['_hash'] != current['_hash']] + [current]
 
 
-def codex_slots(rows, path, bindings=None, base=0):
+def codex_slots(rows, path, bindings=None, base=0, legacy_bindings=None, *, writable=True):
     if not rows:
         return []
-    slots = json.loads(path.read_bytes()) if path.exists() else {}
-    if (not isinstance(slots, dict) or any(type(i) is not int for i in slots.values())
-            or sorted(slots.values()) != list(range(len(slots)))):
-        raise ValueError()
-    initial = len(slots)
-    for row in rows:
-        key = row.pop('_hash')
-        row['slot'] = slots.setdefault(key, len(slots))
+    if not writable:
+        slots = {}
+        for row in rows:
+            key = row.pop('_hash')
+            legacy = row.pop('_legacy_hash', None)
+            row['slot'] = slots.setdefault(key, len(slots))
+            if bindings is not None:
+                bindings[base + row['slot']] = 'codex:' + key
+            if legacy_bindings is not None and legacy and legacy != key:
+                legacy_bindings['codex:' + key] = 'codex:' + legacy
+        return sorted(rows, key=lambda row: row['slot'])
+    path = _valid_abs_path(path)
+    if path is None:
+        return codex_slots(rows, path, bindings=bindings, base=base,
+                           legacy_bindings=legacy_bindings, writable=False)
+    with _file_lock(path) as acquired:
+        if not acquired:
+            return codex_slots(rows, path, bindings=bindings, base=base,
+                               legacy_bindings=legacy_bindings, writable=False)
+        slots, ok = _load_slots_file(path)
+        if not ok:
+            return codex_slots(rows, path, bindings=bindings, base=base,
+                               legacy_bindings=legacy_bindings, writable=False)
+        slots, migrated = _apply_slot_migration(slots, rows)
+        initial = len(slots)
+        planned = []
+        for row in rows:
+            key = row['_hash']
+            legacy = row.get('_legacy_hash')
+            slot_idx = slots.setdefault(key, len(slots))
+            planned.append((row, key, legacy, slot_idx))
+        if migrated or initial != len(slots):
+            atomic(path, slots)
+    for row, key, legacy, slot_idx in planned:
+        row.pop('_hash', None)
+        row.pop('_legacy_hash', None)
+        row['slot'] = slot_idx
         if bindings is not None:
-            bindings[base + row['slot']] = 'codex:' + key
-    if initial != len(slots):
-        atomic(path, slots)
+            bindings[base + slot_idx] = 'codex:' + key
+        if legacy_bindings is not None and legacy and legacy != key:
+            legacy_bindings['codex:' + key] = 'codex:' + legacy
     return sorted(rows, key=lambda row: row['slot'])
 
 
 def load_registry(path):
-    entries = json.loads(path.read_bytes()) if path.exists() else {}
+    status, raw = _safe_read_regular_file(path, MAX_META_BYTES)
+    if status == 'missing':
+        return {}
+    if status != 'ok':
+        raise OSError('unsafe registry path')
+    entries = json.loads(raw)
+    if not isinstance(entries, dict):
+        raise ValueError()
     codes, generations = set(), set()
     for entry in entries.values():
+        if not isinstance(entry, dict):
+            raise ValueError()
         code, generation = entry['code'], entry['generation']
         if (not re.fullmatch('[A-Z0-9]{6}', code) or code.isalpha() or code.isdigit()
                 or not re.fullmatch('[a-f0-9]{32}', generation)
@@ -1759,22 +2101,38 @@ def load_registry(path):
     return entries
 
 
-def bind_rows(rows, codex, bindings, path, codex_base=None):
-    entries = load_registry(path)
-    used = {entry['code'] for entry in entries.values()}
+def _read_manual_names(path):
     names = path.parent / 'Menu/names.json'
-    manual = set()
-    if names.exists():
-        try:
-            saved_names = json.loads(names.read_bytes())
-            manual = set(saved_names.get('labels', []))
-            custom = saved_names.get('custom')
-            if isinstance(custom, dict):
-                manual.update(v for v in custom.values() if isinstance(v, str))
-            used.update(manual)
-        except (OSError, TypeError, ValueError, AttributeError):
-            pass
+    raw = _safe_read_file(names, MAX_META_BYTES)
+    if raw is None:
+        return set()
+    try:
+        saved_names = json.loads(raw)
+        manual = set(saved_names.get('labels', []))
+        custom = saved_names.get('custom')
+        if isinstance(custom, dict):
+            manual.update(v for v in custom.values() if isinstance(v, str))
+        return manual
+    except (OSError, TypeError, ValueError, AttributeError):
+        return set()
+
+
+def _bind_entries_in_memory(entries, bindings, manual, legacy_map=None, migrate=True):
+    used = {entry['code'] for entry in entries.values()}
+    used.update(manual)
     changed = False
+    if legacy_map:
+        for key in bindings.values():
+            legacy_key = legacy_map.get(key)
+            if legacy_key and legacy_key != key and legacy_key in entries:
+                if migrate:
+                    if key not in entries:
+                        entries[key] = entries.pop(legacy_key)
+                    else:
+                        entries.pop(legacy_key)
+                    changed = True
+                elif key not in entries:
+                    entries[key] = dict(entries[legacy_key])
     for key in bindings.values():
         if key in entries and entries[key]['code'] not in manual:
             continue
@@ -1786,16 +2144,42 @@ def bind_rows(rows, codex, bindings, path, codex_base=None):
         generation = entries[key]['generation'] if key in entries else secrets.token_hex(16)
         entries[key] = dict(code=code, generation=generation)
         changed = True
-    if changed:
-        atomic(path, entries)
+    return changed
+
+
+def bind_rows(rows, codex, bindings, path, codex_base=None, legacy_map=None, *, writable=True):
+    path = _valid_abs_path(path)
+    if path is None:
+        return
+    manual = _read_manual_names(path)
+    if not writable:
+        try:
+            entries = load_registry(path)
+        except (OSError, ValueError, TypeError, KeyError):
+            entries = {}
+        _bind_entries_in_memory(entries, bindings, manual, legacy_map=legacy_map, migrate=False)
+    else:
+        with _file_lock(path) as acquired:
+            if not acquired:
+                try:
+                    entries = load_registry(path)
+                except (OSError, ValueError, TypeError, KeyError):
+                    entries = {}
+                _bind_entries_in_memory(entries, bindings, manual, legacy_map=legacy_map, migrate=False)
+            else:
+                entries = load_registry(path)
+                changed = _bind_entries_in_memory(
+                    entries, bindings, manual, legacy_map=legacy_map, migrate=True)
+                if changed:
+                    atomic(path, entries)
     offset = len(rows) if codex_base is None else codex_base
     for i, row in list(enumerate(rows)) + [(offset + r['slot'], r) for r in codex]:
-        if row is not None and i in bindings:
+        if row is not None and i in bindings and bindings[i] in entries:
             entry = entries[bindings[i]]
             row.update(code=entry['code'], generation=entry['generation'])
 
 
-def _valid_history_path(raw):
+def _valid_abs_path(raw):
     """Return Path only for clean absolute paths without '..' segments or NUL bytes."""
     if raw is None:
         return None
@@ -1811,17 +2195,20 @@ def _valid_history_path(raw):
     return p
 
 
+_valid_history_path = _valid_abs_path
+
+
 def history_file_path(history_file=None):
-    """Resolve local hashed quota history cache path with test/env isolation.
+    """Resolve local quota history cache path with test/env isolation.
 
     Returns None (disabling history I/O) if an explicit override or AIUSAGEBOARD_HISTORY_FILE
     is relative or contains '..' segments, so invalid overrides never touch the default home file.
     """
     if history_file is not None:
-        return _valid_history_path(history_file)
+        return _valid_abs_path(history_file)
     override = os.environ.get('AIUSAGEBOARD_HISTORY_FILE')
     if override is not None and override.strip():
-        return _valid_history_path(override)
+        return _valid_abs_path(override)
     return HOME / 'Library/Application Support/AiUsageBoard/quota-history.json'
 
 
@@ -1840,7 +2227,7 @@ def _is_macos_system_symlink(path):
         return False
 
 
-def _inspect_history_parent(parent):
+def _inspect_safe_parent(parent):
     """Walk every ancestor from root down to parent via os.lstat().
 
     Returns (status, missing_dirs) where status is 'ok', 'missing', or 'unsafe'.
@@ -1869,9 +2256,12 @@ def _inspect_history_parent(parent):
     return 'ok', []
 
 
-def _validate_history_parent(parent, create=False):
+_inspect_history_parent = _inspect_safe_parent
+
+
+def _validate_safe_parent(parent, create=False):
     """Validate all existing ancestors of parent (no symlinks except macOS /tmp and /var)."""
-    status, missing = _inspect_history_parent(parent)
+    status, missing = _inspect_safe_parent(parent)
     if status == 'unsafe':
         return False
     if status == 'missing':
@@ -1891,7 +2281,7 @@ def _validate_history_parent(parent, create=False):
             except OSError:
                 return False
         return True
-    if create and parent.name == 'AiUsageBoard':
+    if create and parent.name in ('AiUsageBoard', 'UsageBoard'):
         try:
             st = os.lstat(parent)
             if not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
@@ -1901,8 +2291,60 @@ def _validate_history_parent(parent, create=False):
     return True
 
 
+_validate_history_parent = _validate_safe_parent
+
+
+def _safe_read_regular_file(path, max_bytes):
+    """Safely read a regular file with full ancestor and O_NOFOLLOW symlink checks."""
+    path = _valid_abs_path(path)
+    if path is None:
+        return 'unsafe', None
+    parent_status, _ = _inspect_safe_parent(path.parent)
+    if parent_status == 'unsafe':
+        return 'unsafe', None
+    if parent_status == 'missing':
+        return 'missing', None
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return 'missing', None
+    except OSError:
+        return 'unsafe', None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return 'unsafe', None
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return 'missing', None
+    except OSError:
+        return 'unsafe', None
+    try:
+        f_st = os.fstat(fd)
+        if not stat.S_ISREG(f_st.st_mode):
+            return 'unsafe', None
+        if f_st.st_size > max_bytes:
+            return 'oversized', None
+        raw = bytearray()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            raw.extend(chunk)
+            if len(raw) > max_bytes:
+                return 'oversized', None
+        return 'ok', bytes(raw)
+    except OSError:
+        return 'unsafe', None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _valid_history_key(key):
-    return isinstance(key, str) and bool(_ANON_HISTORY_KEY_RE.fullmatch(key))
+    return isinstance(key, str) and bool(_HISTORY_KEY_RE.fullmatch(key))
 
 
 def _sanitize_history_point(raw):
@@ -1962,11 +2404,11 @@ def _serialize_history_bounded(safe_accounts, max_bytes=MAX_HISTORY_BYTES):
 
 
 @contextmanager
-def _history_file_lock(path, timeout=1.5):
+def _file_lock(path, timeout=1.5):
     """Acquire a non-blocking exclusive flock on a sibling lock file with O_NOFOLLOW/0o600."""
     fd = None
     acquired = False
-    if path is not None and _validate_history_parent(path.parent, create=True):
+    if path is not None and _validate_safe_parent(path.parent, create=True):
         lock_path = path.parent / ('.' + path.stem + '.lock')
         try:
             try:
@@ -2014,6 +2456,9 @@ def _history_file_lock(path, timeout=1.5):
                 os.close(fd)
             except OSError:
                 pass
+
+
+_history_file_lock = _file_lock
 
 
 def load_quota_history(path):
@@ -2093,7 +2538,7 @@ def load_quota_history(path):
 
 
 def save_quota_history(path, accounts):
-    """Atomically persist hashed quota history with 0o700 dir and 0o600 file permissions."""
+    """Atomically persist HMAC-hashed local quota history with 0o700 dir and 0o600 file permissions."""
     path = _valid_history_path(path)
     if path is None or not _validate_history_parent(path.parent, create=True):
         return False
@@ -2242,8 +2687,28 @@ def _extract_window_history(points, win, window_seconds, reset_tolerance, upper_
     return _downsample_history(filtered, HISTORY_OUTPUT_MAX_POINTS)
 
 
-def update_quota_history(rows, codex, bindings, codex_base=None, now_ts=None, history_file=None):
-    """Record current hashed quota snapshots and attach filtered shortHistory/weekHistory."""
+def _merge_history_points(existing_pts, legacy_pts):
+    """Merge legacy and current history points sorted by timestamp, deduplicating collisions."""
+    tagged = [(pt, 0) for pt in legacy_pts] + [(pt, 1) for pt in existing_pts]
+    tagged.sort(key=lambda item: (item[0]['at'], item[1]))
+    merged = []
+    merged_prios = []
+    for pt, prio in tagged:
+        if merged and abs(pt['at'] - merged[-1]['at']) < 1e-3:
+            if prio >= merged_prios[-1]:
+                merged[-1] = pt
+                merged_prios[-1] = prio
+        else:
+            merged.append(pt)
+            merged_prios.append(prio)
+    return merged[-HISTORY_MAX_POINTS:]
+
+
+def update_quota_history(rows, codex, bindings, codex_base=None, now_ts=None,
+                         history_file=None, legacy_map=None, *, writable=True):
+    """Record current quota snapshots and attach filtered shortHistory/weekHistory."""
+    if not writable:
+        return
     current_ts = time.time() if now_ts is None else float(now_ts)
     path = history_file_path(history_file)
     if path is None:
@@ -2266,10 +2731,21 @@ def update_quota_history(rows, codex, bindings, codex_base=None, now_ts=None, hi
     with _history_file_lock(path) as acquired:
         if not acquired:
             return
-        accounts, writable = load_quota_history(path)
+        accounts, file_writable = load_quota_history(path)
         pruned_initial = _prune_history(accounts, current_ts)
         changed = pruned_initial != accounts
         accounts = pruned_initial
+
+        if legacy_map:
+            for key, _row in identified:
+                legacy_key = legacy_map.get(key)
+                if legacy_key and legacy_key != key and legacy_key in accounts:
+                    legacy_pts = accounts.pop(legacy_key)
+                    existing_pts = accounts.get(key, [])
+                    merged = _merge_history_points(existing_pts, legacy_pts)
+                    if merged:
+                        accounts[key] = merged
+                    changed = True
 
         for key, row in identified:
             at = row.get('at')
@@ -2291,7 +2767,7 @@ def update_quota_history(rows, codex, bindings, codex_base=None, now_ts=None, hi
                 changed = True
 
         accounts = _trim_accounts_by_recency(_prune_history(accounts, current_ts), HISTORY_MAX_ACCOUNTS)
-        if writable and (changed or (identified and not path.exists())):
+        if file_writable and (changed or (identified and not path.exists())):
             save_quota_history(path, accounts)
 
     for key, row in identified:
@@ -2308,84 +2784,109 @@ def update_quota_history(rows, codex, bindings, codex_base=None, now_ts=None, hi
             row['weekHistory'] = week_hist
 
 
-def local(*, read_cli=False, history_file=None):
+def local(*, read_cli=False, history_file=None, salt_file=None):
+    salt_bytes, salt_persistent = load_or_create_salt(salt_file=salt_file)
     rows = []
     bindings = {}
-    if read_cli:
-        team_claude, team_gemini, team_dedup = [], None, set()
-        try:
-            team_payload = fetch_teamai_usage()
-            if team_payload is not None:
-                team_claude, team_gemini, team_dedup = parse_teamai_usage(team_payload)
-        except Exception:
+    legacy_map = {}
+    with _use_salt(salt_bytes):
+        if read_cli:
             team_claude, team_gemini, team_dedup = [], None, set()
-
-        claude_rows = list(team_claude)
-        try:
-            standalone_claude = current_claude_accounts(
-                HOME, STATE, skip_hashes=team_dedup, require_identity=bool(team_claude))
-            for row in standalone_claude:
-                if row.get('_hash') not in team_dedup:
-                    claude_rows.append(row)
-                    team_dedup.add(row['_hash'])
-        except Exception:
-            pass
-        if claude_rows:
             try:
-                claude_rows = service_slots(claude_rows, STATE / 'claude-slots.json')
-            except (OSError, ValueError, TypeError):
-                pass
-            for row in claude_rows:
-                h = row.pop('_hash')
-                idx = len(rows)
-                rows.append(row)
-                bindings[idx] = 'claude:' + h
+                team_payload = fetch_teamai_usage()
+                if team_payload is not None:
+                    team_claude, team_gemini, team_dedup = parse_teamai_usage(team_payload)
+            except Exception:
+                team_claude, team_gemini, team_dedup = [], None, set()
 
-        gemini_rows = []
-        if team_gemini is not None:
-            gemini_rows.append(team_gemini)
-        else:
+            claude_rows = list(team_claude)
             try:
-                gemini_row = current_gemini_oauth(HOME)
-                if gemini_row is not None:
-                    gemini_rows.append(gemini_row)
+                standalone_claude = current_claude_accounts(
+                    HOME, STATE, skip_hashes=team_dedup, require_identity=bool(team_claude))
+                for row in standalone_claude:
+                    if row.get('_hash') not in team_dedup:
+                        claude_rows.append(row)
+                        team_dedup.add(row['_hash'])
             except Exception:
                 pass
-        if gemini_rows:
-            try:
-                gemini_rows = service_slots(gemini_rows, STATE / 'gemini-slots.json')
-            except (OSError, ValueError, TypeError):
-                pass
-            for row in gemini_rows:
-                h = row.pop('_hash')
-                idx = len(rows)
-                rows.append(row)
-                bindings[idx] = 'gemini:' + h
-    now = dt.datetime.now()
-    sessions = []
-    try:
-        cost, codex = scan(HOME, now, sessions_out=sessions)
-    except Exception:
-        cost, codex, sessions = dict(at=None, day=None, month=None), [], []
-    if read_cli:
-        codex = with_current_quota(codex, current_codex())
-    anonymous = [r for r in codex if r.get('accountUnverified')]
-    codex_base = len(rows)
-    try:
-        codex = codex_slots([r for r in codex if '_hash' in r], STATE / 'codex-slots.json', bindings, base=codex_base)
-    except Exception:
-        codex = []
-    try:
-        bind_rows(rows, codex, bindings, STATE / 'display-codes.json', codex_base=codex_base)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        pass
-    try:
-        update_quota_history(
-            rows, codex, bindings, codex_base=codex_base,
-            now_ts=now.timestamp(), history_file=history_file)
-    except Exception:
-        pass
-    return dict(local=cost, codex=codex + anonymous, rows=rows, sessions=sessions)
+            if claude_rows:
+                try:
+                    claude_rows = service_slots(
+                        claude_rows, STATE / 'claude-slots.json', writable=salt_persistent)
+                except (OSError, ValueError, TypeError):
+                    pass
+                for row in claude_rows:
+                    h = row.pop('_hash')
+                    lh = row.pop('_legacy_hash', None)
+                    idx = len(rows)
+                    rows.append(row)
+                    key = 'claude:' + h
+                    bindings[idx] = key
+                    if lh and lh != h:
+                        legacy_map[key] = 'claude:' + lh
+
+            gemini_rows = []
+            if team_gemini is not None:
+                gemini_rows.append(team_gemini)
+            else:
+                try:
+                    gemini_row = current_gemini_oauth(HOME)
+                    if gemini_row is not None:
+                        gemini_rows.append(gemini_row)
+                except Exception:
+                    pass
+            if gemini_rows:
+                try:
+                    gemini_rows = service_slots(
+                        gemini_rows, STATE / 'gemini-slots.json', writable=salt_persistent)
+                except (OSError, ValueError, TypeError):
+                    pass
+                for row in gemini_rows:
+                    h = row.pop('_hash')
+                    lh = row.pop('_legacy_hash', None)
+                    idx = len(rows)
+                    rows.append(row)
+                    key = 'gemini:' + h
+                    bindings[idx] = key
+                    if lh and lh != h:
+                        legacy_map[key] = 'gemini:' + lh
+        now = dt.datetime.now()
+        sessions = []
+        try:
+            cost, codex = scan(HOME, now, sessions_out=sessions)
+        except Exception:
+            cost, codex, sessions = dict(at=None, day=None, month=None), [], []
+        if read_cli:
+            codex = with_current_quota(codex, current_codex())
+        unverified = [r for r in codex if r.get('accountUnverified')]
+        for r in unverified:
+            r.pop('_legacy_hash', None)
+        codex_base = len(rows)
+        try:
+            codex = codex_slots(
+                [r for r in codex if '_hash' in r],
+                STATE / 'codex-slots.json',
+                bindings,
+                base=codex_base,
+                legacy_bindings=legacy_map,
+                writable=salt_persistent,
+            )
+        except Exception:
+            codex = []
+        try:
+            bind_rows(
+                rows, codex, bindings, STATE / 'display-codes.json',
+                codex_base=codex_base, legacy_map=legacy_map, writable=salt_persistent)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            pass
+        try:
+            update_quota_history(
+                rows, codex, bindings, codex_base=codex_base,
+                now_ts=now.timestamp(), history_file=history_file,
+                legacy_map=legacy_map, writable=salt_persistent)
+        except Exception:
+            pass
+    return dict(local=cost, codex=codex + unverified, rows=rows, sessions=sessions)
 
 
 if __name__ == '__main__':

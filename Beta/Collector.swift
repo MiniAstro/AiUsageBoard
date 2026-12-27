@@ -38,6 +38,9 @@ struct Metric {
             return nil
         }
         let known: [String: String] = [
+            "claude-fable-5-2": "Fable 5.2",
+            "claude-opus-5-6": "Opus 5.6",
+            "claude-sonnet-5-6": "Sonnet 5.6",
             "claude-opus-5-5": "Opus 5.5",
             "claude-sonnet-5-5": "Sonnet 5.5",
             "claude-haiku-5-5": "Haiku 5.5",
@@ -76,8 +79,9 @@ struct Metric {
         tokens = input + output + hits + writes
         let rates: (Double, Double, Double)
         switch model {
-        case "claude-opus-5-5": rates = (4,20,0.2)
-        case "claude-sonnet-5-5": rates = (2,10,0.1)
+        case "claude-fable-5-2": rates = (8,40,0.2)
+        case "claude-opus-5-6", "claude-opus-5-5": rates = (4,20,0.2)
+        case "claude-sonnet-5-6", "claude-sonnet-5-5": rates = (2,10,0.1)
         case "claude-opus-5", "claude-opus-4-8": rates = (5,25,0.5)
         case "claude-sonnet-4-6": rates = (3,15,0.3)
         case "claude-haiku-5-5": rates = tokens-output <= 100000 ? (0.1,0.5,0.01) : (0.5,2.5,0.05)

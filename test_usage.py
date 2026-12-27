@@ -3,6 +3,7 @@ import datetime as dt
 import http.client
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,10 +58,44 @@ class TestUsage(unittest.TestCase):
         self.assertNotIn('개인정보는 일절 저장하지 않습니다', readme_text)
         self.assertNotIn('익명', readme_text)
 
+    def test_claude_models_match_beta_collector(self):
+        swift = (Path(u.__file__).resolve().parent / 'Beta/Collector.swift').read_text(encoding='utf-8')
+        labels = dict(re.findall(r'"(claude-[\w-]+)": "([^"]+)"', swift))
+        for model, label in {'claude-fable-5-2': 'Fable 5.2', 'claude-opus-5-6': 'Opus 5.6',
+                             'claude-sonnet-5-6': 'Sonnet 5.6', 'claude-opus-5-5': 'Opus 5.5'}.items():
+            self.assertEqual(labels[model], label)
+        source = Path(u.__file__).read_text(encoding='utf-8')
+        self.assertEqual(labels, dict(re.findall(r"'(claude-[\w-]+)': '([^']+)'", source)))
+
+        # (input, output, cache read) USD per million; Haiku also has a >100k tier.
+        rates = {}
+        for names, values in re.findall(r'case ("claude-.+?): rates = (.+)', swift):
+            tiers = [tuple(map(float, t.split(','))) for t in re.findall(r'\(([\d.,]+)\)', values)]
+            for model in re.findall(r'"([^"]+)"', names):
+                rates[model] = tiers
+        self.assertEqual(rates['claude-fable-5-2'], [(8, 40, .2)])
+        self.assertEqual(rates['claude-opus-5-6'], [(4, 20, .2)])
+        self.assertEqual(rates['claude-sonnet-5-6'], [(2, 10, .1)])
+        for model in labels:
+            self.assertEqual(u.model_label(model, 'claude'), labels[model])
+            for tier, size in enumerate((1000, 200000)):
+                for field, column in (('input_tokens', 0), ('cache_read_input_tokens', 2)):
+                    counts = dict(input_tokens=0, output_tokens=10, cache_read_input_tokens=0,
+                                  cache_creation_input_tokens=0)
+                    counts[field] = size
+                    actual = u.price(model, counts)
+                    if model not in rates:
+                        self.assertIsNone(actual)
+                        continue
+                    want = rates[model][min(tier, len(rates[model]) - 1)]
+                    self.assertAlmostEqual(actual, (size * want[column] + 10 * want[1]) / 1e6, places=12)
+
     def test_prices(self):
         a = dict(input_tokens=100, output_tokens=10, cache_read_input_tokens=20,
                  cache_creation_input_tokens=9, cache_creation=dict(
                      ephemeral_1h_input_tokens=4, ephemeral_5m_input_tokens=5))
+        for model, micros in [('claude-fable-5-2', 1318), ('claude-opus-5-6', 661), ('claude-sonnet-5-6', 330.5)]:
+            self.assertAlmostEqual(u.price(model, a), micros / 1e6, places=12)
         self.assertAlmostEqual(u.price('claude-opus-5-5', a), (400 + 200 + 4 + 32 + 25) / 1e6)
         a.pop('cache_creation')
         self.assertIsNone(u.price('claude-opus-5-5', a))

@@ -373,6 +373,16 @@ import Foundation
         precondition(Metric.label(for: "private-secret-model-xyz", claude: true) == nil)
         precondition(Metric.label(for: "claude-sonnet-5-5", claude: true) == "Sonnet 5.5")
         precondition(Metric.label(for: "gpt-6.3-astra", claude: false) == "Astra 6.3")
+        let priced: [String: Any] = ["input_tokens": 100, "output_tokens": 10, "cache_read_input_tokens": 20,
+                                     "cache_creation_input_tokens": 9,
+                                     "cache_creation": ["ephemeral_1h_input_tokens": 4, "ephemeral_5m_input_tokens": 5]]
+        for (model, label, micros) in [("claude-fable-5-2", "Fable 5.2", 1318.0),
+                                       ("claude-opus-5-6", "Opus 5.6", 661.0),
+                                       ("claude-sonnet-5-6", "Sonnet 5.6", 330.5)] {
+            let metric = Metric(Date(timeIntervalSince1970: 0), model, priced, claude: true)
+            precondition(metric?.modelLabel == label)
+            precondition(abs((metric?.cost ?? 0) - micros / 1e6) < 1e-12)
+        }
 
         // Verify 0% exhausted Codex weekly quota across month boundary (observed >30m ago, future reset)
         let exhaustedDir = dir.appendingPathComponent("exhausted-codex/sessions", isDirectory: true)

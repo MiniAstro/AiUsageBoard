@@ -1139,6 +1139,9 @@ def model_label(model, provider):
             return 'Gemini'
         return None
     known = {
+        'claude-fable-5-2': 'Fable 5.2',
+        'claude-opus-5-6': 'Opus 5.6',
+        'claude-sonnet-5-6': 'Sonnet 5.6',
         'claude-opus-5-5': 'Opus 5.5',
         'claude-sonnet-5-5': 'Sonnet 5.5',
         'claude-haiku-5-5': 'Haiku 5.5',
@@ -1380,7 +1383,8 @@ def price(model, u):
         c = count(u, 'cache_read_input_tokens')
         w = count(u, 'cache_creation_input_tokens')
         haiku = (.1, .5, .01) if i + c + w <= 100000 else (.5, 2.5, .05)
-        a, b, r = {'claude-haiku-5-5': haiku, 'claude-opus-5-5': (4, 20, .2), 'claude-sonnet-5-5': (2, 10, .1),
+        a, b, r = {'claude-fable-5-2': (8, 40, .2), 'claude-opus-5-6': (4, 20, .2), 'claude-sonnet-5-6': (2, 10, .1),
+                   'claude-haiku-5-5': haiku, 'claude-opus-5-5': (4, 20, .2), 'claude-sonnet-5-5': (2, 10, .1),
                    'claude-opus-5': (5, 25, .5), 'claude-opus-4-8': (5, 25, .5),
                    'claude-sonnet-4-6': (3, 15, .3)}[raw]
         hour = count(u['cache_creation'], 'ephemeral_1h_input_tokens') if w else 0

@@ -4,7 +4,7 @@
 
 ## Download
 
-**[⬇ Download the latest release](https://github.com/MiniAstro/AiUsageBoard/releases/latest)** (`AiUsageBoard-1.3.2.dmg`)
+**[⬇ Download the latest release](https://github.com/MiniAstro/AiUsageBoard/releases/latest)** (`AiUsageBoard-1.3.3.dmg`)
 
 - **Requirements**: macOS 14 (Sonoma) or later, Python 3.9+ (`/usr/bin/python3` from Xcode Command Line Tools, or Homebrew `python3`)
 - **Universal binary**: Apple Silicon (arm64) + Intel (x86_64)
@@ -12,12 +12,16 @@
 - **Install**: open the DMG → drag `AiUsageBoard.app` into `Applications` → launch it. It lives in the menu bar (no Dock icon).
 - Free and open source under the [MIT License](LICENSE).
 
-## What's new in 1.3.2
+## What's new in 1.3.3
+
+- **Claude Fable 5.2, Opus 5.6 and Sonnet 5.6** now show their full model names and estimated costs, including cache reads and writes.
+- See [Upgrading to 1.3.3](#upgrading-to-133) for known limitations.
+
+### Changes in 1.3.2
 
 - **All accounts visible at once**: the **요약** (Summary) tab lists every detected account without a fixed-height scroll box. The list scrolls only when it would not fit on your screen.
 - **Popover height follows the content** when you expand or collapse a row, switch tabs, or dismiss a notice.
 - **Notices about the salt file** (`hash-salt`): the app tells you when it had to create a new salt, when it repaired loose permissions to `0600`, and when the file is damaged or unsafe. See [If the salt file is lost or damaged](#if-the-salt-file-is-lost-or-damaged).
-- **Known limitations when upgrading**: see [Upgrading to 1.3.2](#upgrading-to-132).
 
 ## Features
 
@@ -64,7 +68,7 @@
 - **Loose permissions** (for example `0644`): repaired to `0600` automatically; aliases, codes and history continue.
 - **Empty, damaged, a symbolic link, or unreadable**: the app stops saving history, aliases and plan choices for detected accounts, so existing data is not overwritten, and shows a notice. Display codes stay the same between refreshes while the app is running. If you have a backup, put the original `hash-salt` back and refresh: everything reconnects. If you delete the damaged file instead, the app creates a new salt, as in the "Lost" case.
 
-### Upgrading to 1.3.2
+### Upgrading to 1.3.3
 
 - **Directly from 1.1.0**: an account from a standard macOS Claude Code login can lose its link to its alias and display code, and the notice about a new salt can appear with it. Enter the same alias again: click **계정 설정** (Account settings) at the bottom of the popover, choose the account, type the alias and click **별칭 저장** (Save alias).
 - **From 1.3.0 or earlier**: if none of your existing accounts is visible at the first refresh, the notice about a new salt can appear although your data is unchanged. The accounts reconnect when they are visible again.
@@ -76,7 +80,7 @@
 
 macOS 14 이상에서 **Claude Code · Codex · Gemini CLI 계정의 잔여 한도·초기화 예정 시각·토큰 환산액·최근 12주 활동 히트맵·작업 세션별 사용량**을 메뉴 막대에서 바로 확인하는 네이티브 유틸리티입니다. 별도의 외부 중계 도구 없이 단독 Claude Code · Codex · Gemini CLI만으로 어떤 Mac에서도 100% 독립 동작하며, 로컬에 `teamai` CLI가 설치된 환경에서는 TeamAI의 다중 Claude · Gemini 계정과 미등록 단독 계정을 중복 없이 자동으로 함께 표시합니다. [AI Token Monitor](https://github.com/soulduse/ai-token-monitor)의 기능 범위를 참고해 독립 구현했습니다.
 
-## 주요 기능 (v1.3.2)
+## 주요 기능 (v1.3.3)
 
 - **계정 목록 전체 펼침 표시 및 자동 크기 팝오버 (`요약` 탭)**:
   - 감지된 모든 계정 행을 고정 높이 스크롤 박스에 가두지 않고 **계정 수대로 전체 펼쳐 한눈에 표시**합니다. 계정 행 클릭으로 소진 예측 드로어를 펼치거나 접을 때, 상단 안내 배너 표시/닫기 및 `요약`/`세션별` 탭 전환 시에도 팝오버 높이가 콘텐츠에 맞춰 즉시 갱신됩니다.
@@ -92,7 +96,7 @@ macOS 14 이상에서 **Claude Code · Codex · Gemini CLI 계정의 잔여 한�
     - **백업**: `hash-salt`를 지우거나 백업에서 빠뜨리면 별칭·표시 코드·플랜 설정·이력이 계정과 끊기고, 이 파일 없이는 되살릴 수 없습니다. `~/Library/Application Support/UsageBoard` 폴더를 통째로 백업하고, 이력이 있는 `~/Library/Application Support/AiUsageBoard` 폴더도 함께 백업하세요.
     - **1.3.0 이하에서 업그레이드**: 처음 갱신할 때 보이는 계정의 순서·표시 코드·별칭과 최근 8일 이력을 새 키로 자동으로 옮깁니다. 그때 보이지 않은 계정은 다음에 보일 때 옮기며, 그전까지는 소금 없는 예전 키가 파일에 남습니다.
     - **소금 파일을 잃거나 깨졌을 때**: 파일이 없으면 새 소금을 만들고 팝오버 위쪽에 안내합니다. 이때 표시 코드가 바뀌고 이력이 새로 시작되며, 같은 별칭을 다시 입력할 수 있습니다. 원래 `hash-salt`를 되돌리지 않으면 옛 이력은 다시 연결되지 않습니다. 권한이 느슨하면 `0600`으로 자동 복구합니다. 파일이 비었거나 깨졌거나 심볼릭 링크이거나 읽을 수 없으면 기존 데이터를 덮어쓰지 않도록 이력·별칭·감지된 계정의 플랜 저장을 멈추고 안내합니다.
-    - **1.3.2로 업그레이드할 때 알려진 제한**: 1.1.0에서 바로 올리면 macOS의 표준 Claude Code 로그인 계정은 별칭·표시 코드가 분리될 수 있고, 새 소금 안내가 함께 뜰 수 있습니다. 팝오버 아래쪽 `계정 설정`에서 계정을 고르고 같은 별칭을 다시 입력하고 `별칭 저장`을 누르면 됩니다. 1.3.0 이하에서 올린 첫 갱신에 기존 계정이 하나도 보이지 않으면 데이터가 그대로여도 새 소금 안내가 뜰 수 있으며, 계정이 다시 보이면 이어집니다. 1.3.1에서 소금을 이미 잃은 채 올리면 안내가 뜨지 않을 수 있습니다.
+    - **1.3.3으로 업그레이드할 때 알려진 제한**: 1.1.0에서 바로 올리면 macOS의 표준 Claude Code 로그인 계정은 별칭·표시 코드가 분리될 수 있고, 새 소금 안내가 함께 뜰 수 있습니다. 팝오버 아래쪽 `계정 설정`에서 계정을 고르고 같은 별칭을 다시 입력하고 `별칭 저장`을 누르면 됩니다. 1.3.0 이하에서 올린 첫 갱신에 기존 계정이 하나도 보이지 않으면 데이터가 그대로여도 새 소금 안내가 뜰 수 있으며, 계정이 다시 보이면 이어집니다. 1.3.1에서 소금을 이미 잃은 채 올리면 안내가 뜨지 않을 수 있습니다.
     - 8일이 지난 기록은 앱이 갱신될 때 이 파일에서 삭제하고, 계정당 최대 300개까지만 보관합니다. 소금 파일 문제로 저장이 멈춘 동안에는 이 삭제도 멈춥니다.
     - 같은 해시가 `~/Library/Application Support/UsageBoard`의 `claude-slots.json`·`codex-slots.json`·`gemini-slots.json`·`display-codes.json`에도 있으며(계정 순서와 표시 코드 유지용), 이 파일들에는 8일 삭제가 적용되지 않습니다.
     - 현재 차트에 필요한 기록(시각·잔여율, 계정 해시 없음)은 `~/Library/Application Support/UsageBoard/Menu/summary.json`에도 들어가며, 갱신에 성공할 때마다 덮어씁니다(소금 파일 문제로 저장이 멈춘 동안은 제외). 이력을 지우려면 앱을 종료하고 `quota-history.json`과 이 파일을 삭제하세요.
@@ -116,7 +120,7 @@ macOS 14 이상에서 **Claude Code · Codex · Gemini CLI 계정의 잔여 한�
 
 ## 설치 (공증 DMG 배포판)
 
-1. GitHub Releases에서 `AiUsageBoard-1.3.2.dmg`를 내려받아 엽니다.
+1. GitHub Releases에서 `AiUsageBoard-1.3.3.dmg`를 내려받아 엽니다.
 2. `AiUsageBoard.app`을 `Applications` 폴더로 끌어다 놓습니다.
 3. 실행하면 Dock 아이콘 없이 메뉴 막대에 아이콘과 오늘의 추정 토큰 환산액이 표시됩니다. 팝오버를 닫아도 10분마다 자동 갱신하고 절전 해제 시 다시 읽습니다.
 
@@ -142,10 +146,10 @@ Beta/test.sh
 
 ```sh
 # 임시 서명 드라이런 (Universal arm64 + x86_64 + DMG 구조/권한/프라이버시 자동 검증)
-UNIVERSAL=1 APP_NAME=AiUsageBoard BUNDLE_ID=me.riyenas.AiUsageBoard APP_VERSION=1.3.2 APP_BUILD=6 SIGN_IDENTITY=- scripts/package-dmg.sh
+UNIVERSAL=1 APP_NAME=AiUsageBoard BUNDLE_ID=me.riyenas.AiUsageBoard APP_VERSION=1.3.3 APP_BUILD=7 SIGN_IDENTITY=- scripts/package-dmg.sh
 
 # 공증용 빌드 (Developer ID Application + Hardened Runtime + Timestamp)
-UNIVERSAL=1 APP_NAME=AiUsageBoard BUNDLE_ID=me.riyenas.AiUsageBoard APP_VERSION=1.3.2 APP_BUILD=6 \
+UNIVERSAL=1 APP_NAME=AiUsageBoard BUNDLE_ID=me.riyenas.AiUsageBoard APP_VERSION=1.3.3 APP_BUILD=7 \
   SIGN_IDENTITY="Developer ID Application: <TEAM>" scripts/package-dmg.sh
 ```
 
@@ -166,14 +170,15 @@ UNIVERSAL=1 APP_NAME=AiUsageBoard BUNDLE_ID=me.riyenas.AiUsageBoard APP_VERSION=
   - Codex는 세션과 누계 토큰 키로 `.codex/sessions`와 `.codex/archived_sessions` 복제본을 하나로 묶어 비용·토큰·세션 목록 모두 한 번만 집계합니다.
   - Gemini는 `~/.gemini/tmp/*/chats`의 `.json`·`.jsonl` 기록에서 메시지 ID 기준으로 중복을 제거해 집계합니다.
 
-## 추정 단가 기준 (2026-12-22)
+## 추정 단가 기준 (2026-12-27)
 
 표준 API 토큰 100만 개당 USD 추정 기준이며 실제 청구액·구독료와 다릅니다. 미지원 모델은 토큰과 히트맵·세션 목록에 포함하되 환산액은 `단가 미지원`으로 표시하고 합계에서 제외합니다.
 
 | 모델 | 일반 입력 | 출력 | 캐시 읽기 | 쓰기 단기 / 장기 |
 |---|---:|---:|---:|---:|
-| Claude Opus 5.5 | 4 | 20 | 0.20 | 5 / 8 |
-| Claude Sonnet 5.5 | 2 | 10 | 0.10 | 2.5 / 4 |
+| Claude Fable 5.2 | 8 | 40 | 0.20 | 10 / 16 |
+| Claude Opus 5.6, 5.5 | 4 | 20 | 0.20 | 5 / 8 |
+| Claude Sonnet 5.6, 5.5 | 2 | 10 | 0.10 | 2.5 / 4 |
 | Claude Haiku 5.5 ≤100k | 0.10 | 0.50 | 0.01 | 0.125 / 0.20 |
 | Claude Haiku 5.5 >100k | 0.50 | 2.50 | 0.05 | 0.625 / 1 |
 | Claude Opus 5, 4.8 | 5 | 25 | 0.50 | 6.25 / 10 |

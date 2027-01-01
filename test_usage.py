@@ -1586,7 +1586,7 @@ time.sleep(30)
             ))
         u.save_quota_history(hist_file, {key: many_pts})
         r6 = run_once(base + 200.0, 30.0, 60.0, cur_s_res=s_res, cur_w_res=w_res)
-        stored, writable = u.load_quota_history(hist_file)
+        stored, writable = u._load_quota_history_with_meta(hist_file)[:2]
         self.assertTrue(writable)
         self.assertLessEqual(len(stored[key]), u.HISTORY_MAX_POINTS)
         self.assertTrue(all(p['at'] >= (base + 200.0) - u.HISTORY_RETENTION_SECONDS for p in stored[key]))
@@ -1601,7 +1601,7 @@ time.sleep(30)
         real_target.write_text('{"sentinel":true}')
         sym_file = self.root / 'sym-history.json'
         sym_file.symlink_to(real_target)
-        loaded, writable = u.load_quota_history(sym_file)
+        loaded, writable = u._load_quota_history_with_meta(sym_file)[:2]
         self.assertEqual(loaded, {})
         self.assertFalse(writable)
         self.assertFalse(u.save_quota_history(sym_file, {'claude:' + u.digest('x'): [dict(at=1000.0, s_rem=50.0)]}))
@@ -1613,7 +1613,7 @@ time.sleep(30)
         sym_dir = self.root / 'sym-dir'
         sym_dir.symlink_to(real_dir)
         sym_dir_file = sym_dir / 'quota-history.json'
-        loaded_dir, writable_dir = u.load_quota_history(sym_dir_file)
+        loaded_dir, writable_dir = u._load_quota_history_with_meta(sym_dir_file)[:2]
         self.assertEqual(loaded_dir, {})
         self.assertFalse(writable_dir)
         self.assertFalse(u.save_quota_history(sym_dir_file, {'claude:' + u.digest('x'): [dict(at=1000.0, s_rem=50.0)]}))
@@ -1622,14 +1622,14 @@ time.sleep(30)
         # 3. Corrupt JSON recovers safely to empty history
         corrupt_file = self.root / 'corrupt-history.json'
         corrupt_file.write_text('{not valid json!!!')
-        loaded_corrupt, writable_corrupt = u.load_quota_history(corrupt_file)
+        loaded_corrupt, writable_corrupt = u._load_quota_history_with_meta(corrupt_file)[:2]
         self.assertEqual(loaded_corrupt, {})
         self.assertTrue(writable_corrupt)
 
         # 4. Oversized file (> 2 MiB) recovers safely
         big_file = self.root / 'big-history.json'
         big_file.write_bytes(b' ' * (u.MAX_HISTORY_BYTES + 16))
-        loaded_big, writable_big = u.load_quota_history(big_file)
+        loaded_big, writable_big = u._load_quota_history_with_meta(big_file)[:2]
         self.assertEqual(loaded_big, {})
         self.assertTrue(writable_big)
 
@@ -1700,7 +1700,7 @@ time.sleep(30)
         sample_acct = {'claude:' + u.digest('mid-test'): [dict(at=1000.0, s_rem=50.0)]}
 
         for candidate in (existing_sub_hist, new_sub_hist):
-            loaded, writable = u.load_quota_history(candidate)
+            loaded, writable = u._load_quota_history_with_meta(candidate)[:2]
             self.assertEqual(loaded, {})
             self.assertFalse(writable)
             self.assertFalse(u.save_quota_history(candidate, sample_acct))
@@ -1743,8 +1743,8 @@ time.sleep(30)
         fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with patch.object(u, '_history_file_lock', wraps=u._history_file_lock):
-                with u._history_file_lock(locked_hist, timeout=0.05) as acquired:
+            with patch.object(u, '_file_lock', wraps=u._file_lock):
+                with u._file_lock(locked_hist, timeout=0.05) as acquired:
                     self.assertFalse(acquired)
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -1758,10 +1758,10 @@ time.sleep(30)
         self.assertTrue(locked_hist.exists())
         self.assertEqual(stat.S_IMODE(lock_file.stat().st_mode), 0o600)
 
-        # OSError raised inside `with _history_file_lock(...)` propagates as original OSError (not RuntimeError)
+        # OSError raised inside `with _file_lock(...)` propagates as original OSError (not RuntimeError)
         # and cleanly releases the flock so another descriptor can immediately re-acquire it.
         with self.assertRaisesRegex(OSError, 'body-io-error'):
-            with u._history_file_lock(locked_hist, timeout=0.5) as acquired:
+            with u._file_lock(locked_hist, timeout=0.5) as acquired:
                 self.assertTrue(acquired)
                 raise OSError('body-io-error')
         probe_fd = os.open(lock_file, os.O_RDWR)
@@ -1778,7 +1778,7 @@ time.sleep(30)
             k = f'claude:acct_{idx:03d}'
             many_accounts[k] = [dict(at=1_766_000_000.0 + idx * 10.0, s_rem=50.0)]
         self.assertTrue(u.save_quota_history(recency_file, many_accounts))
-        loaded_rec, _ = u.load_quota_history(recency_file)
+        loaded_rec, _ = u._load_quota_history_with_meta(recency_file)[:2]
         self.assertEqual(len(loaded_rec), u.HISTORY_MAX_ACCOUNTS)
         # Most recent 100 accounts (010..109) kept; oldest 10 (000..009) evicted
         self.assertIn('claude:acct_109', loaded_rec)
@@ -2252,7 +2252,7 @@ time.sleep(30)
         self.assertEqual(reg['codex:' + leg_x_unobs], dict(code='X9P8Q7', generation='77' * 16))
         self.assertEqual(json.loads(mig_hist.read_text()).get('saltVersion'), 1)
 
-        hist_after, _ = u.load_quota_history(mig_hist)
+        hist_after, _ = u._load_quota_history_with_meta(mig_hist)[:2]
         self.assertNotIn('claude:' + leg_c1, hist_after)
         self.assertNotIn('gemini:' + leg_g1, hist_after)
         self.assertNotIn('codex:' + leg_x1, hist_after)
@@ -2287,7 +2287,7 @@ time.sleep(30)
         reg3 = json.loads((mig_state / 'display-codes.json').read_text())
         self.assertNotIn('claude:' + leg_c_unobs, reg3)
         self.assertEqual(reg3['claude:' + hmac_c_unobs], dict(code='C9Z8Y7', generation='22' * 16, saltVersion=1))
-        hist3, _ = u.load_quota_history(mig_hist)
+        hist3, _ = u._load_quota_history_with_meta(mig_hist)[:2]
         self.assertNotIn('claude:' + leg_c_unobs, hist3)
         self.assertIn('claude:' + hmac_c_unobs, hist3)
 
@@ -2337,7 +2337,7 @@ time.sleep(30)
             history_file=both_hist, legacy_map={'claude:' + hmac_c1: 'claude:' + leg_c1},
         )
         self.assertEqual([pt['rem'] for pt in h_row['shortHistory']], [95.0, 80.0, 70.0, 60.0])
-        merged_hist, _ = u.load_quota_history(both_hist)
+        merged_hist, _ = u._load_quota_history_with_meta(both_hist)[:2]
         self.assertNotIn('claude:' + leg_c1, merged_hist)
         self.assertEqual(len(merged_hist['claude:' + hmac_c1]), 4)
 
@@ -2424,8 +2424,6 @@ time.sleep(30)
         self.assertEqual(stat.S_IMODE(fresh_salt.stat().st_mode), 0o600)
         self.assertNotIn('saltNotice', first)
         self.assertEqual(len(first['rows']), 1)
-        orig_code = first['rows'][0]['code']
-        orig_gen = first['rows'][0]['generation']
         orig_salt_hex = fresh_salt.read_text(encoding='ascii')
 
         # Empty persistent files must not trigger false salt recreation warning
@@ -2830,7 +2828,7 @@ time.sleep(30)
         # Legacy Claude data remains intact on disk
         self.assertIn(leg_c_only, json.loads((s3_state / 'claude-slots.json').read_text()))
         self.assertIn('claude:' + leg_c_only, json.loads((s3_state / 'display-codes.json').read_text()))
-        s3_hist_mid, _ = u.load_quota_history(s3_hist)
+        s3_hist_mid, _ = u._load_quota_history_with_meta(s3_hist)[:2]
         self.assertIn('claude:' + leg_c_only, s3_hist_mid)
         # When Claude comes back online next refresh, it migrates losslessly with no saltNotice
         with patch.object(u, 'HOME', self.root), patch.object(u, 'STATE', s3_state), \

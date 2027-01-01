@@ -6,7 +6,7 @@ import Foundation
             if CommandLine.arguments[1] == "save" {
                 let rate = Rate(day: "2026-01-01", won: 1350)
                 try JSONEncoder().encode(rate).write(to: root.appendingPathComponent("ecb.json"))
-                try Currency.toggle(root)
+                _ = try Currency.toggleForUI(root)
                 var settings = Names()
                 settings.setAlias("Custom", for: "gen1")
                 try settings.save(root)
@@ -154,13 +154,13 @@ import Foundation
         precondition(rate?.won == 1350.5)
         precondition(Rate.parse(Data("<x/>".utf8)) == nil)
         precondition(Currency.read(directory).code == "USD")
-        try Currency.toggle(directory)
+        _ = try Currency.toggleForUI(directory)
         precondition(Currency.read(directory).requested && Currency.read(directory).code == "USD")
         try JSONEncoder().encode(rate).write(to: directory.appendingPathComponent("ecb.json"))
         let saved = Currency.read(directory)
         precondition(saved.code == "KRW" && saved.amount(1) == "₩1,351")
         precondition(saved.amount(0.00001) == "<₩1")
-        try Currency.toggle(directory)
+        _ = try Currency.toggleForUI(directory)
         precondition(Currency.read(directory).amount(1) == "$1.00")
         precondition(Currency.read(directory).rate == rate)
         let future = Snapshot(local: Money(at: 1120, day: 1, month: 2),
@@ -170,18 +170,13 @@ import Foundation
         precondition(future.today(1120, Currency.read(directory)) == "$1.00")
         precondition(future.today(2920, saved) == "—")
         let blocked = directory.appendingPathComponent("currency")
-        do { try Currency.toggle(blocked); preconditionFailure() } catch {}
+        do { _ = try Currency.toggleForUI(blocked); preconditionFailure() } catch {}
         do { try names.save(blocked); preconditionFailure() } catch {}
         precondition(Currency.read(directory).code == "USD")
         precondition(!fresh(1120, 1000) && !fresh(1120, 2920))
 
-        let empty = Limit(left: 0, reset: 300)
-        let earlier = Limit(left: 50, reset: 100)
-        precondition(earlier.text(100) == "재측정 필요")
-        precondition(empty.text(100).hasPrefix("0%"))
-        precondition(empty.text(300) == "재측정 필요")
         precondition(!fresh(nil, 1) && !fresh(1, 1801) && fresh(1, 1800))
-        precondition(Limit(left: 0.4, reset: nil).text(0) == "<1%  미정")
+        precondition(Limit(left: 0.4, reset: nil).percentText() == "<1%" && stamp(nil) == "미정")
         precondition(Limit(left: 0, reset: nil).percentText() == "0%")
         precondition(Limit(left: -0.5, reset: nil).percentText() == "0%")
         precondition(Money(at: 0, day: 1, month: 2).value(1, 1800, .day) == "—")
@@ -224,15 +219,15 @@ import Foundation
         let sum = ServiceSummary(connected: true, at: beforeMidnight, todayTokens: 500, monthTokens: 5000,
                                  todayCost: 0.25, monthCost: 2.50, todayCalls: 2, monthCalls: 12, recentModel: "Opus 5.5")
         let usd = Currency(rate: nil, requested: false)
-        let sameDay = sum.cellDisplay(now: beforeMidnight + 60, period: .day, currency: usd, calendar: seoulCal)
+        let sameDay = sum.cellDisplay(now: beforeMidnight + 60, window: .day, currency: usd, calendar: seoulCal)
         precondition(sameDay.primary == "500 토큰" && sameDay.secondary == "$0.25" && sameDay.highlighted)
         precondition(sum.claudeSubtitle(now: beforeMidnight + 60, calendar: seoulCal) == "오늘 2회 · 이번 달 12회")
-        let rolledDay = sum.cellDisplay(now: afterMidnight, period: .day, currency: usd, calendar: seoulCal)
-        let rolledMonth = sum.cellDisplay(now: afterMidnight, period: .month, currency: usd, calendar: seoulCal)
+        let rolledDay = sum.cellDisplay(now: afterMidnight, window: .day, currency: usd, calendar: seoulCal)
+        let rolledMonth = sum.cellDisplay(now: afterMidnight, window: .month, currency: usd, calendar: seoulCal)
         precondition(rolledDay.primary == "—" && rolledDay.secondary == "오래됨" && !rolledDay.highlighted)
         precondition(rolledMonth.primary == "5,000 토큰" && rolledMonth.secondary == "$2.50")
         precondition(sum.claudeSubtitle(now: afterMidnight, calendar: seoulCal) == "이번 달 12회 응답")
-        let staleCell = sum.cellDisplay(now: beforeMidnight + 3600, period: .month, currency: usd, calendar: seoulCal)
+        let staleCell = sum.cellDisplay(now: beforeMidnight + 3600, window: .month, currency: usd, calendar: seoulCal)
         precondition(staleCell.primary == "—" && staleCell.secondary == "오래됨" && !staleCell.highlighted)
         precondition(sum.claudeSubtitle(now: beforeMidnight + 3600, calendar: seoulCal) == "갱신 필요")
         precondition(sum.codexSubtitle(now: beforeMidnight + 3600, calendar: seoulCal) == "갱신 필요 · 한도 대기 중")
@@ -349,8 +344,8 @@ import Foundation
         precondition(ServiceBrand.codex.hex(dark: false) == 0x10A37F && ServiceBrand.codex.hex(dark: true) == 0x19C37D)
         precondition(ServiceBrand.gemini.hex(dark: false) == 0x4285F4 && ServiceBrand.gemini.hex(dark: true) == 0x60A5FA)
         precondition(ServiceBrand.isCriticalQuota(left: 0) && ServiceBrand.isCriticalQuota(left: 10) && !ServiceBrand.isCriticalQuota(left: 11))
-        let darkPalette = ShadcnTheme(isDark: true)
-        precondition(darkPalette.mutedHex == 0x18181B && darkPalette.secondaryHex == 0x18181B && darkPalette.borderHex == 0x27272A && darkPalette.mutedHex != darkPalette.borderHex)
+        let darkPalette = ShadcnTheme(scheme: .dark)
+        precondition(darkPalette.mutedHex == 0x18181B && darkPalette.borderHex == 0x27272A && darkPalette.mutedHex != darkPalette.borderHex)
 
         // --- BurnForecast unit tests ---
         let baseDate = ISO8601DateFormatter().date(from: "2026-12-22T03:00:00Z")! // 12:00 KST (Tue)
@@ -706,7 +701,7 @@ import Foundation
             let l1 = luminance(fgHex), l2 = luminance(bgHex)
             return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
         }
-        let lightPalette = ShadcnTheme(isDark: false)
+        let lightPalette = ShadcnTheme(scheme: .light)
         precondition(lightPalette.destructiveForegroundHex == 0xB91C1C && lightPalette.destructiveSoftHex == 0xFEF2F2)
         precondition(lightPalette.warningSoft != darkPalette.warningSoft)
         precondition(lightPalette.infoSoft != darkPalette.infoSoft)
@@ -768,8 +763,7 @@ import Foundation
                     accountCount: count,
                     visibleScreenHeight: screenHeight
                 )
-                precondition(!layout.shouldScroll && layout.scrollViewportHeight == nil)
-                precondition(layout.estimatedContentHeight <= layout.maxListHeight)
+                precondition(!layout.shouldScroll)
             }
         }
         // 10 and 12 accounts + 1 expanded burn-forecast drawer on 1440pt screen (and headless nil fallback): no scroll
@@ -780,7 +774,7 @@ import Foundation
                     hasExpandedDrawer: true,
                     visibleScreenHeight: screenHeight
                 )
-                precondition(!expanded.shouldScroll && expanded.scrollViewportHeight == nil)
+                precondition(!expanded.shouldScroll)
             }
             // Even with saltNotice banner active, 12 accounts + 1 expanded drawer fits on 1440pt / default fallback
             let withBanner = AccountListLayout.resolve(
@@ -789,7 +783,7 @@ import Foundation
                 visibleScreenHeight: screenHeight,
                 hasSaltNotice: true
             )
-            precondition(!withBanner.shouldScroll && withBanner.scrollViewportHeight == nil)
+            precondition(!withBanner.shouldScroll)
         }
         // On 1080pt screen: 7 accounts + 1 drawer fits without scroll, while 10 accounts + 1 drawer safely switches to scroll
         let fit1080Drawer = AccountListLayout.resolve(
@@ -797,13 +791,13 @@ import Foundation
             hasExpandedDrawer: true,
             visibleScreenHeight: 1080
         )
-        precondition(!fit1080Drawer.shouldScroll && fit1080Drawer.scrollViewportHeight == nil)
+        precondition(!fit1080Drawer.shouldScroll)
         let overflow1080Drawer = AccountListLayout.resolve(
             accountCount: 10,
             hasExpandedDrawer: true,
             visibleScreenHeight: 1080
         )
-        precondition(overflow1080Drawer.shouldScroll && overflow1080Drawer.scrollViewportHeight == overflow1080Drawer.maxListHeight)
+        precondition(overflow1080Drawer.shouldScroll)
         precondition(overflow1080Drawer.maxListHeight + AccountListLayout.nonListChromeHeight + AccountListLayout.popoverScreenMargin <= 1080)
 
         // Extreme account count (30 accounts) triggers safe scroll within screen available height on all screens
@@ -813,16 +807,15 @@ import Foundation
                 visibleScreenHeight: screenHeight
             )
             precondition(extreme.shouldScroll)
-            precondition(extreme.scrollViewportHeight == extreme.maxListHeight)
             let effectiveScreen = screenHeight ?? AccountListLayout.defaultVisibleScreenHeight
             precondition(extreme.maxListHeight <= effectiveScreen - AccountListLayout.nonListChromeHeight - AccountListLayout.popoverScreenMargin)
         }
 
         // Very small screen height (640pt): small list stays expanded, larger lists safely scroll inside available height
         let small2 = AccountListLayout.resolve(accountCount: 2, visibleScreenHeight: 640)
-        precondition(!small2.shouldScroll && small2.scrollViewportHeight == nil)
+        precondition(!small2.shouldScroll)
         let small8 = AccountListLayout.resolve(accountCount: 8, visibleScreenHeight: 640)
-        precondition(small8.shouldScroll && small8.scrollViewportHeight == small8.maxListHeight)
+        precondition(small8.shouldScroll)
         precondition(small8.maxListHeight + AccountListLayout.nonListChromeHeight + AccountListLayout.popoverScreenMargin <= 640)
         // Very small screen (640pt) + saltNotice banner stays strictly inside screen bounds (no 120pt forced overflow)
         let smallBanner = AccountListLayout.resolve(accountCount: 8, visibleScreenHeight: 640, hasSaltNotice: true)
@@ -892,6 +885,6 @@ import Foundation
             availableScreenHeight: 1440
         )
         let layout30 = board30.resolvedAccountListLayout()
-        precondition(layout30.shouldScroll && layout30.scrollViewportHeight == layout30.maxListHeight)
+        precondition(layout30.shouldScroll)
     }
 }

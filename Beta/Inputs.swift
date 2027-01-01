@@ -77,13 +77,6 @@ enum Source: String, CaseIterable {
         case .archive: "Codex · archived_sessions"
         }
     }
-    var shortTitle: String {
-        switch self {
-        case .claude: "Claude Code 연결"
-        case .codex: "Codex 연결"
-        case .archive: "Codex 보관 세션 연결"
-        }
-    }
     var subtitle: String {
         switch self {
         case .claude: "오늘·이번 달 토큰, 환산액, 12주 활동 기록"

@@ -77,9 +77,6 @@ struct Currency {
         guard let path = directory?.appendingPathComponent("currency") else { throw CocoaError(.fileWriteUnknown) }
         try (krw ? "KRW" : "USD").write(to: path, atomically: true, encoding: .utf8)
     }
-    static func toggle(_ directory: URL? = Currency.directory) throws {
-        try setRequested(!read(directory).requested, directory)
-    }
     static func toggleForUI(
         _ directory: URL? = Currency.directory,
         isFetchingRate: Bool = false

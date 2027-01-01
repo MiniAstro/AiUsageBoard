@@ -300,11 +300,6 @@ def _inspect_existing_persistent_data(state_dir=None, history_file=None):
     return dict(has_data=has_data, has_salt_marker=has_salt_marker, services=services)
 
 
-def _has_existing_persistent_data(state_dir=None, history_file=None):
-    """Return True if any valid persistent slot, display-code, or quota-history file already exists."""
-    return _inspect_existing_persistent_data(state_dir=state_dir, history_file=history_file)['has_data']
-
-
 def _salt_notice_payload(status, persistent):
     if status in ('ok', 'created'):
         return None
@@ -816,19 +811,6 @@ def parse_claude_oauth_usage(payload, at, account_hash, plan_fields=None, legacy
     return row
 
 
-def current_claude_oauth(home=None, state_dir=None):
-    """Fetch standalone local Claude Code account quota."""
-    creds = read_claude_oauth_credentials(home=home, state_dir=state_dir)
-    if creds is None:
-        return None
-    payload = fetch_claude_oauth_usage(creds['token'])
-    if payload is None:
-        return None
-    return parse_claude_oauth_usage(
-        payload, time.time(), creds['hash'], creds.get('plan_fields'),
-        legacy_hash=creds.get('legacy_hash'))
-
-
 def current_claude_accounts(home=None, state_dir=None, skip_hashes=None, require_identity=False):
     rows = []
     skipped = skip_hashes or set()
@@ -870,12 +852,6 @@ def _jwt_subject_hashes(id_token):
     return None
 
 
-def _jwt_subject_hash(id_token):
-    """Extract a stable hashed identity from a JWT payload in memory. Never return raw claims."""
-    pair = _jwt_subject_hashes(id_token)
-    return pair[0] if pair is not None else None
-
-
 def _read_gemini_active_account_hashes(gemini_dir):
     raw = _safe_read_file(gemini_dir / 'google_accounts.json', MAX_META_BYTES)
     if raw is None:
@@ -889,11 +865,6 @@ def _read_gemini_active_account_hashes(gemini_dir):
     except (ValueError, TypeError):
         pass
     return None
-
-
-def _read_gemini_active_account_hash(gemini_dir):
-    pair = _read_gemini_active_account_hashes(gemini_dir)
-    return pair[0] if pair is not None else None
 
 
 def _extract_gemini_oauth(raw, now=None, active_account_hash=None, active_account_legacy_hash=None):
@@ -1102,10 +1073,6 @@ def model_label(model, provider):
     if not isinstance(model, str):
         return None
     raw = model.strip().lower()
-    if provider is True:
-        provider = 'claude'
-    elif provider is False:
-        provider = 'codex'
     if provider == 'codex':
         if raw == 'gpt-6.3-astra':
             return 'Astra 6.3'
@@ -1294,17 +1261,6 @@ def project_from_gemini_dir(proj_dir, current_user=None):
     return sanitize_candidate(slug, blocked)
 
 
-def safe_project_name(cwd, dir_name, session_hash, current_user=None):
-    user = HOME.name if current_user is None else current_user
-    name = project_from_cwd(cwd, current_user=user)
-    if name:
-        return name
-    name = project_from_claude_dir(dir_name, current_user=user)
-    if name:
-        return name
-    return '세션 ' + session_hash[:8]
-
-
 def _normalize_gemini_tokens(msg):
     """Extract and validate Gemini token counts from CLI `tokens` or API `usageMetadata`."""
     def opt_count(mapping, key):
@@ -1431,10 +1387,6 @@ def audit_counts(stats, provider, u, amount):
 
 
 def token_count(provider, counts):
-    if provider is True:
-        provider = 'claude'
-    elif provider is False:
-        provider = 'codex'
     if provider == 'gemini':
         keys = ('input_tokens', 'output_tokens', 'thoughts_tokens', 'tool_tokens')
         if any(type(counts.get(k, 0)) is not int or not 0 <= counts.get(k, 0) <= 10**10 for k in keys):
@@ -1471,10 +1423,6 @@ def _quota_account_hashes(payload, limits):
             and payload.get('account_id', value) == value):
         return digest(value), legacy_digest(value)
     return None, None
-
-
-def quota_account(payload, limits):
-    return _quota_account_hashes(payload, limits)[0]
 
 
 def scan(home, now, audit=None, sessions_out=None):
@@ -2368,9 +2316,6 @@ def _valid_abs_path(raw):
     return p
 
 
-_valid_history_path = _valid_abs_path
-
-
 def history_file_path(history_file=None):
     """Resolve local quota history cache path with test/env isolation.
 
@@ -2429,9 +2374,6 @@ def _inspect_safe_parent(parent):
     return 'ok', []
 
 
-_inspect_history_parent = _inspect_safe_parent
-
-
 def _validate_safe_parent(parent, create=False):
     """Validate all existing ancestors of parent (no symlinks except macOS /tmp and /var)."""
     status, missing = _inspect_safe_parent(parent)
@@ -2462,9 +2404,6 @@ def _validate_safe_parent(parent, create=False):
         except OSError:
             pass
     return True
-
-
-_validate_history_parent = _validate_safe_parent
 
 
 def _safe_read_regular_file(path, max_bytes):
@@ -2635,19 +2574,16 @@ def _file_lock(path, timeout=1.5):
                 pass
 
 
-_history_file_lock = _file_lock
-
-
 def _load_quota_history_with_meta(path):
     """Safely load quota history without following symlinks.
 
     Returns (accounts_dict, writable, salt_version) where writable=False if path or any
     ancestor is unsafe. Corrupt JSON or oversized files recover cleanly to empty history.
     """
-    path = _valid_history_path(path)
+    path = _valid_abs_path(path)
     if path is None:
         return {}, False, None
-    parent_status, _ = _inspect_history_parent(path.parent)
+    parent_status, _ = _inspect_safe_parent(path.parent)
     if parent_status == 'unsafe':
         return {}, False, None
     if parent_status == 'missing':
@@ -2717,20 +2653,10 @@ def _load_quota_history_with_meta(path):
     return _trim_accounts_by_recency(accounts, HISTORY_MAX_ACCOUNTS), True, salt_version
 
 
-def load_quota_history(path):
-    """Safely load quota history without following symlinks.
-
-    Returns (accounts_dict, writable) where writable=False if path or any ancestor is unsafe.
-    Corrupt JSON or oversized files recover cleanly to empty history.
-    """
-    accounts, writable, _ = _load_quota_history_with_meta(path)
-    return accounts, writable
-
-
 def save_quota_history(path, accounts, *, salt_version=None):
     """Atomically persist HMAC-hashed local quota history with 0o700 dir and 0o600 file permissions."""
-    path = _valid_history_path(path)
-    if path is None or not _validate_history_parent(path.parent, create=True):
+    path = _valid_abs_path(path)
+    if path is None or not _validate_safe_parent(path.parent, create=True):
         return False
     try:
         st = os.lstat(path)
@@ -2912,13 +2838,13 @@ def update_quota_history(rows, codex, bindings, codex_base=None, now_ts=None,
             if _valid_history_key(key):
                 identified.append((key, row))
 
-    parent_status, _ = _inspect_history_parent(path.parent)
+    parent_status, _ = _inspect_safe_parent(path.parent)
     if parent_status == 'unsafe':
         return
     if not identified and (parent_status == 'missing' or not path.exists()):
         return
 
-    with _history_file_lock(path) as acquired:
+    with _file_lock(path) as acquired:
         if not acquired:
             return
         accounts, file_writable, existing_salt_version = _load_quota_history_with_meta(path)

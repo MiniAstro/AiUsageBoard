@@ -88,9 +88,6 @@ struct ShadcnTheme {
     init(scheme: ColorScheme) {
         self.isDark = scheme == .dark
     }
-    init(isDark: Bool) {
-        self.isDark = isDark
-    }
 
     // Core shadcn/ui Zinc tokens
     var backgroundHex: UInt32 { isDark ? 0x09090B : 0xFFFFFF }
@@ -101,8 +98,6 @@ struct ShadcnTheme {
     var borderHex: UInt32 { isDark ? 0x27272A : 0xE4E4E7 }
     var primaryHex: UInt32 { isDark ? 0xFAFAFA : 0x18181B }
     var primaryForegroundHex: UInt32 { isDark ? 0x18181B : 0xFAFAFA }
-    var secondaryHex: UInt32 { isDark ? 0x18181B : 0xF4F4F5 }
-    var secondaryForegroundHex: UInt32 { isDark ? 0xFAFAFA : 0x18181B }
     var destructiveHex: UInt32 { 0xEF4444 }
     var destructiveSoftHex: UInt32 { isDark ? 0x3B1618 : 0xFEF2F2 }
     var destructiveForegroundHex: UInt32 { isDark ? 0xFCA5A5 : 0xB91C1C }
@@ -119,8 +114,6 @@ struct ShadcnTheme {
     var border: Color { Color(hex: borderHex) }
     var primary: Color { Color(hex: primaryHex) }
     var primaryForeground: Color { Color(hex: primaryForegroundHex) }
-    var secondary: Color { Color(hex: secondaryHex) }
-    var secondaryForeground: Color { Color(hex: secondaryForegroundHex) }
     var destructive: Color { Color(hex: destructiveHex) }
     var destructiveSoft: Color { Color(hex: destructiveSoftHex) }
     var destructiveForeground: Color { Color(hex: destructiveForegroundHex) }
@@ -141,7 +134,7 @@ struct ShadcnTheme {
 }
 
 enum ShadcnButtonVariant {
-    case primary, secondary, outline, ghost, destructiveOutline
+    case primary, outline, ghost
 }
 
 struct ShadcnButtonStyle: ButtonStyle {
@@ -154,25 +147,20 @@ struct ShadcnButtonStyle: ButtonStyle {
         let bg: Color = {
             switch variant {
             case .primary: theme.primary
-            case .secondary: theme.secondary
             case .outline: pressed ? theme.muted : theme.card
             case .ghost: pressed ? theme.muted : .clear
-            case .destructiveOutline: pressed ? theme.destructiveSoft : theme.card
             }
         }()
         let fg: Color = {
             switch variant {
             case .primary: theme.primaryForeground
-            case .secondary: theme.secondaryForeground
             case .outline: theme.foreground
             case .ghost: theme.mutedForeground
-            case .destructiveOutline: theme.destructiveForeground
             }
         }()
         let stroke: Color = {
             switch variant {
             case .outline: theme.border
-            case .destructiveOutline: theme.destructive.opacity(0.45)
             default: .clear
             }
         }()
@@ -232,11 +220,6 @@ struct ThemeSwitcher: View {
 struct Limit: Codable, Equatable {
     let left: Double
     let reset: Double?
-    func text(_ now: Double) -> String {
-        if let reset, reset <= now { return "재측정 필요" }
-        let percent = left <= 0 ? "0" : (left < 1 ? "<1" : String(Int(left.rounded(.down))))
-        return "\(percent)%  " + stamp(reset)
-    }
     func percentText() -> String {
         if left <= 0 { return "0%" }
         return left < 1 ? "<1%" : "\(Int(left.rounded(.down)))%"
@@ -464,15 +447,6 @@ struct ServiceSummary: Codable, Equatable {
             return (primary, currency.amount(cost), tokens > 0)
         }
         return (primary, tokens > 0 ? "단가 미지원" : "기록 없음", tokens > 0)
-    }
-
-    func cellDisplay(
-        now: Double,
-        period: Calendar.Component,
-        currency: Currency,
-        calendar: Calendar = .current
-    ) -> (primary: String, secondary: String, highlighted: Bool) {
-        cellDisplay(now: now, window: period == .day ? .day : .month, currency: currency, calendar: calendar)
     }
 
     func claudeSubtitle(now: Double, calendar: Calendar = .current) -> String {
@@ -743,12 +717,7 @@ struct AccountListLayout: Equatable {
     static let absoluteMinScrollHeight: CGFloat = 60
 
     let maxListHeight: CGFloat
-    let estimatedContentHeight: CGFloat
     let shouldScroll: Bool
-
-    var scrollViewportHeight: CGFloat? {
-        shouldScroll ? maxListHeight : nil
-    }
 
     static func availableListHeight(
         visibleScreenHeight: CGFloat?,
@@ -803,7 +772,6 @@ struct AccountListLayout: Equatable {
         )
         return AccountListLayout(
             maxListHeight: maxHeight,
-            estimatedContentHeight: contentHeight,
             shouldScroll: contentHeight > maxHeight
         )
     }

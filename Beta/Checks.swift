@@ -502,8 +502,8 @@ import Foundation
         let summaryFixture = ServiceSummary(connected: true, at: preMid, todayTokens: 200, monthTokens: 1200,
                                             todayCost: nil, monthCost: 0.5, todayCalls: 1, monthCalls: 5, recentModel: "Sonnet 5.5")
         let usdOnly = Currency(rate: nil, requested: false)
-        precondition(summaryFixture.cellDisplay(now: preMid + 30, period: .day, currency: usdOnly, calendar: kst).secondary == "단가 미지원")
-        precondition(summaryFixture.cellDisplay(now: postMid, period: .day, currency: usdOnly, calendar: kst).secondary == "오래됨")
+        precondition(summaryFixture.cellDisplay(now: preMid + 30, window: .day, currency: usdOnly, calendar: kst).secondary == "단가 미지원")
+        precondition(summaryFixture.cellDisplay(now: postMid, window: .day, currency: usdOnly, calendar: kst).secondary == "오래됨")
         precondition(summaryFixture.claudeSubtitle(now: postMid, calendar: kst) == "이번 달 5회 응답")
         precondition(summaryFixture.claudeSubtitle(now: preMid + 2000, calendar: kst) == "갱신 필요")
         precondition(summaryFixture.codexSubtitle(now: preMid + 2000, calendar: kst) == "갱신 필요 · 한도 대기 중")
@@ -579,8 +579,7 @@ import Foundation
         precondition(SessionSanitizer.fromClaudeDir("-Users-exampleuser-workspace-projects-demo-app", currentUser: "exampleuser") == "demo-app")
         precondition(SessionSanitizer.fromClaudeDir("-Users-exampleuser", currentUser: "exampleuser") == nil)
         precondition(SessionSanitizer.fromClaudeDir("projA", currentUser: "exampleuser") == "projA")
-        let fallbackProj = SessionSanitizer.projectName(cwd: "/Users/exampleuser", dirName: "-Users-exampleuser", sessionHash: "abcdef1234567890", currentUser: "exampleuser")
-        precondition(fallbackProj == "세션 abcdef12")
+        precondition(SessionSanitizer.fallbackLabel(sessionHash: "abcdef1234567890") == "세션 abcdef12")
 
         // --- Multi-provider sessions, Codex sessions+archive dedup, 30d/50-cap, filter/sort & disconnect tests ---
         let sessBase = dir.appendingPathComponent("sess-test", isDirectory: true)
@@ -743,10 +742,10 @@ import Foundation
         themeSuite.set("corrupted", forKey: ThemeMode.storageKey)
         precondition(ThemeMode.read(from: themeSuite) == .system)
 
-        let lightTheme = ShadcnTheme(isDark: false)
-        let darkTheme = ShadcnTheme(isDark: true)
+        let lightTheme = ShadcnTheme(scheme: .light)
+        let darkTheme = ShadcnTheme(scheme: .dark)
         precondition(lightTheme.backgroundHex == 0xFFFFFF && lightTheme.foregroundHex == 0x09090B && lightTheme.borderHex == 0xE4E4E7 && lightTheme.primaryHex == 0x18181B && lightTheme.mutedHex != lightTheme.borderHex)
-        precondition(darkTheme.backgroundHex == 0x09090B && darkTheme.cardHex == 0x111113 && darkTheme.mutedHex == 0x18181B && darkTheme.secondaryHex == 0x18181B && darkTheme.foregroundHex == 0xFAFAFA && darkTheme.borderHex == 0x27272A && darkTheme.primaryHex == 0xFAFAFA && darkTheme.mutedHex != darkTheme.borderHex && darkTheme.secondaryHex != darkTheme.borderHex)
+        precondition(darkTheme.backgroundHex == 0x09090B && darkTheme.cardHex == 0x111113 && darkTheme.mutedHex == 0x18181B && darkTheme.foregroundHex == 0xFAFAFA && darkTheme.borderHex == 0x27272A && darkTheme.primaryHex == 0xFAFAFA && darkTheme.mutedHex != darkTheme.borderHex)
         precondition(ServiceBrand.forService("Claude") == .claude && ServiceBrand.forService("Gemini") == .gemini && ServiceBrand.forService("Codex") == .codex)
         precondition(ServiceBrand.claude.hex(dark: false) == 0xD97757 && ServiceBrand.claude.hex(dark: true) == 0xE08667)
         precondition(ServiceBrand.codex.hex(dark: false) == 0x10A37F && ServiceBrand.codex.hex(dark: true) == 0x19C37D)
@@ -835,7 +834,7 @@ import Foundation
         let betaExpectedExtra = AccountListLayout.betaOnboardingBannerHeight
             + AccountListLayout.betaSummaryHeaderHeight
             + AccountListLayout.betaSummaryRowHeight
-        precondition(betaSmallLayout.shouldScroll && betaSmallLayout.scrollViewportHeight == betaSmallLayout.maxListHeight)
+        precondition(betaSmallLayout.shouldScroll)
         precondition(
             betaSmallLayout.maxListHeight + AccountListLayout.nonListChromeHeight + betaExpectedExtra
                 <= 800 - AccountListLayout.popoverScreenMargin

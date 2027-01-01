@@ -267,21 +267,6 @@ enum SessionSanitizer {
         if raw.hasPrefix("-") { return nil }
         return sanitizeCandidate(raw, blockedUsers: blocked)
     }
-
-    static func projectName(
-        cwd: String?,
-        dirName: String?,
-        sessionHash: String,
-        currentUser: String = currentUsername()
-    ) -> String {
-        if let fromPath = fromCWD(cwd, currentUser: currentUser) {
-            return fromPath
-        }
-        if let fromDir = fromClaudeDir(dirName, currentUser: currentUser) {
-            return fromDir
-        }
-        return fallbackLabel(sessionHash: sessionHash)
-    }
 }
 
 private struct ClaudeRecord {

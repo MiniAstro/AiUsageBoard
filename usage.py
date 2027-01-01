@@ -1073,10 +1073,6 @@ def model_label(model, provider):
     if not isinstance(model, str):
         return None
     raw = model.strip().lower()
-    if provider is True:
-        provider = 'claude'
-    elif provider is False:
-        provider = 'codex'
     if provider == 'codex':
         if raw == 'gpt-6.3-astra':
             return 'Astra 6.3'
@@ -1391,10 +1387,6 @@ def audit_counts(stats, provider, u, amount):
 
 
 def token_count(provider, counts):
-    if provider is True:
-        provider = 'claude'
-    elif provider is False:
-        provider = 'codex'
     if provider == 'gemini':
         keys = ('input_tokens', 'output_tokens', 'thoughts_tokens', 'tool_tokens')
         if any(type(counts.get(k, 0)) is not int or not 0 <= counts.get(k, 0) <= 10**10 for k in keys):
@@ -2324,9 +2316,6 @@ def _valid_abs_path(raw):
     return p
 
 
-_valid_history_path = _valid_abs_path
-
-
 def history_file_path(history_file=None):
     """Resolve local quota history cache path with test/env isolation.
 
@@ -2385,9 +2374,6 @@ def _inspect_safe_parent(parent):
     return 'ok', []
 
 
-_inspect_history_parent = _inspect_safe_parent
-
-
 def _validate_safe_parent(parent, create=False):
     """Validate all existing ancestors of parent (no symlinks except macOS /tmp and /var)."""
     status, missing = _inspect_safe_parent(parent)
@@ -2418,9 +2404,6 @@ def _validate_safe_parent(parent, create=False):
         except OSError:
             pass
     return True
-
-
-_validate_history_parent = _validate_safe_parent
 
 
 def _safe_read_regular_file(path, max_bytes):
@@ -2591,19 +2574,16 @@ def _file_lock(path, timeout=1.5):
                 pass
 
 
-_history_file_lock = _file_lock
-
-
 def _load_quota_history_with_meta(path):
     """Safely load quota history without following symlinks.
 
     Returns (accounts_dict, writable, salt_version) where writable=False if path or any
     ancestor is unsafe. Corrupt JSON or oversized files recover cleanly to empty history.
     """
-    path = _valid_history_path(path)
+    path = _valid_abs_path(path)
     if path is None:
         return {}, False, None
-    parent_status, _ = _inspect_history_parent(path.parent)
+    parent_status, _ = _inspect_safe_parent(path.parent)
     if parent_status == 'unsafe':
         return {}, False, None
     if parent_status == 'missing':
@@ -2673,20 +2653,10 @@ def _load_quota_history_with_meta(path):
     return _trim_accounts_by_recency(accounts, HISTORY_MAX_ACCOUNTS), True, salt_version
 
 
-def load_quota_history(path):
-    """Safely load quota history without following symlinks.
-
-    Returns (accounts_dict, writable) where writable=False if path or any ancestor is unsafe.
-    Corrupt JSON or oversized files recover cleanly to empty history.
-    """
-    accounts, writable, _ = _load_quota_history_with_meta(path)
-    return accounts, writable
-
-
 def save_quota_history(path, accounts, *, salt_version=None):
     """Atomically persist HMAC-hashed local quota history with 0o700 dir and 0o600 file permissions."""
-    path = _valid_history_path(path)
-    if path is None or not _validate_history_parent(path.parent, create=True):
+    path = _valid_abs_path(path)
+    if path is None or not _validate_safe_parent(path.parent, create=True):
         return False
     try:
         st = os.lstat(path)
@@ -2868,13 +2838,13 @@ def update_quota_history(rows, codex, bindings, codex_base=None, now_ts=None,
             if _valid_history_key(key):
                 identified.append((key, row))
 
-    parent_status, _ = _inspect_history_parent(path.parent)
+    parent_status, _ = _inspect_safe_parent(path.parent)
     if parent_status == 'unsafe':
         return
     if not identified and (parent_status == 'missing' or not path.exists()):
         return
 
-    with _history_file_lock(path) as acquired:
+    with _file_lock(path) as acquired:
         if not acquired:
             return
         accounts, file_writable, existing_salt_version = _load_quota_history_with_meta(path)

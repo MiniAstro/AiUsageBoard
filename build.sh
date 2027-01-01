@@ -3,11 +3,6 @@ set -euo pipefail
 umask 022
 cd "$(dirname "$0")"
 
-if [[ "${RELEASE_APP:-0}" == "1" ]]; then
-  APP_NAME="${APP_NAME:-AiUsageBoard}"
-  UNIVERSAL="${UNIVERSAL:-1}"
-fi
-
 app_name="${APP_NAME:-UsageBoard}"
 out_dir="${OUT_DIR:-.build/menu}"
 universal="${UNIVERSAL:-0}"
